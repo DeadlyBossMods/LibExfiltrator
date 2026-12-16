@@ -1,0 +1,11 @@
+## Interface: 16001, 120105, 120107
+## Title: LibExfiltrator
+## Notes: Library: gets values out of the game as screenshots, secret values included.
+## Author: DBM team
+## Version: 1
+## X-Category: Library
+
+LibStub\LibStub.lua
+LibExfiltrator.lua
+TestData.lua
+Test.lua

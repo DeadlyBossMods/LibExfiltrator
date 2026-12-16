@@ -1,0 +1,225 @@
+-- Runs LibExfiltrator outside the game with stubbed frames: lua5.1 tests/harness.lua <dump file> <width> <height> <command>
+-- <command> is what /exfil gets, e.g. "export 2000". Simulates frames, timers and screenshot events, writes every text
+-- on screen at each Screenshot() to the dump file, and opens the preview once to exercise that code.
+-- Under a Lua with WoW's taint and secret values (elune with secret-value support) the library runs as addon code and the
+-- test's secrets are real: any comparison or measurement of one is an error. Under plain Lua 5.1 nothing is secret.
+-- elune's debug library: Lua's plus taint and secret controls
+---@class EluneDebuglib: debuglib
+---@field setstacktaint fun(taint: string?)
+---@field resettaint fun()
+---@field secretunwrap fun(value: any): any
+local vm = debug --[[@as EluneDebuglib]]
+
+local root = arg[0]:match("^(.*)tests/harness%.lua$") or "./"
+local out = assert(io.open(arg[1], "w"))
+local SW, SH = tonumber(arg[2] or 1920), tonumber(arg[3] or 1080)
+local strings, frames, timers, pendingEvents = {}, {}, {}, {}
+local now, frameNo, shots = 1000, 0, 0
+
+local function object(kind)
+	local self = {kind = kind, shown = true, scripts = {}}
+	return setmetatable(self, {__index = function(_, key)
+		if key == "SetText" then return function(o, text) o.text = text end end
+		if key == "GetText" then return function(o) return o.text end end
+		if key == "SetFont" then return function(o, file, size) o.font = file; o.size = size; return true end end
+		if key == "GetFont" then return function(o) return o.font, o.size, "" end end
+		if key == "SetFontObject" then return function(o, f) o.font = type(f) == "table" and f.font or f end end
+		if key == "CreateFontString" then return function(o) local t = object("FontString"); t.parent = o; strings[#strings + 1] = t; return t end end
+		if key == "CreateTexture" then return function() return object("Texture") end end
+		if key == "SetShown" then return function(o, v) o.shown = v end end
+		if key == "Show" then return function(o) o.shown = true end end
+		if key == "Hide" then return function(o) o.shown = false end end
+		if key == "IsShown" then return function(o) return o.shown end end
+		if key == "SetScript" then return function(o, name, f) o.scripts[name] = f end end
+		if key == "GetFrameLevel" then return function() return 101 end end
+		if key == "GetStringWidth" or key == "GetUnboundedStringWidth" then return function(o) return #tostring(rawget(o, "text") or "") * (rawget(o, "size") or 12) * 0.6 end end
+		if key == "GetStringHeight" then return function(o) local _, lines = tostring(rawget(o, "text") or ""):gsub("\n", "") return (lines + 1) * (rawget(o, "size") or 12) * 1.2 end end
+		if key == "SetValue" then return function(o, v) o.value = v end end
+		if key == "SetWidth" then return function(o, v) o.width = v end end
+		if key == "SetSize" then return function(o, w, h) o.width, o.height = w, h end end
+		if key == "GetWidth" then return function(o) return o.width or 0 end end
+		if key == "SetMinMaxValues" then return function(o, a, b) o.minValue, o.maxValue = a, b end end
+		if key == "GetMinMaxValues" then return function(o) return o.minValue or 0, o.maxValue or 0 end end
+		if key == "GetValue" then return function(o) return o.value or 0 end end
+		if key == "SetChecked" then return function(o, v) o.checked = v end end
+		if key == "GetChecked" then return function(o) return o.checked end end
+		if key == "SetTextColor" then return function(o, ...) o.color = {...} end end
+		return function() end
+	end})
+end
+function CreateFrame(kind, _, parent) local f = object(kind); f.parent = parent; frames[#frames + 1] = f; return f end
+_G.CreateFont = function() return object("Font") end
+UIParent, GameFontHighlight, GameTooltip = object("Frame"), object("Font"), object("Frame")
+_G.UISpecialFrames, _G.SlashCmdList, _G.BackdropTemplateMixin = {}, {}, {}
+tinsert, date, strmatch = table.insert, os.date, string.match
+_G.debugstack = function() return "[Interface/AddOns/LibExfiltrator/LibExfiltrator.lua]:1: in main chunk" end
+function GetPhysicalScreenSize() return SW, SH end
+function GetTime() return now end
+function time() return math.floor(now) end
+local cvars = {screenshotFormat = "jpeg"}
+function GetCVar(k) return cvars[k] end
+function SetCVar(k, v) cvars[k] = v end
+-- Code run as an addon: tainted, so secrets can't be read
+local enforcing = secretwrap ~= nil and securecall ~= nil and vm.setstacktaint ~= nil
+local function asAddon(fn, ...)
+	if not enforcing then return fn(...) end
+	local args, n = {...}, select("#", ...)
+	return securecall(function()
+		vm.setstacktaint("LibExfiltrator")
+		return fn(unpack(args, 1, n))
+	end)
+end
+-- The harness's own checks read what the addon code wrote: secure() first (reading tainted values taints the reader,
+-- and tainted code can't unwrap), then plain() on values read after it.
+local function secure()
+	if enforcing then vm.resettaint() end
+end
+local function plain(value)
+	if enforcing and issecretvalue(value) then
+		return vm.secretunwrap(value)
+	end
+	return value
+end
+-- Secrets made by the test, counted
+local madeSecrets = 0
+local wrap = secretwrap
+if enforcing then
+	secretwrap = function(value)
+		madeSecrets = madeSecrets + 1
+		return wrap(value)
+	end
+else
+	secretwrap = function(v) return v end
+	issecretvalue = function() return false end
+end
+C_Timer = {After = function(delay, f) timers[#timers + 1] = {at = now + delay, f = f} end}
+-- Any-Hex/XML10 with the sets the library asks for
+_G.C_Intl = {Transliterate = function(text, id)
+	-- the game does this in C; here the stand-in steps out of the addon's taint to read the secret, and back in
+	local secret = issecretvalue(text)
+	if secret then
+		vm.resettaint()
+		text = vm.secretunwrap(text)
+		vm.setstacktaint("LibExfiltrator")
+	end
+	local keep = id:find("0-9.\\-", 1, true) and "^[%w%.%-]$" or id:find("\\-", 1, true) and "^[%w%-]$" or "^%w$"
+	local parts, i = {}, 1
+	while i <= #text do
+		local b = text:byte(i)
+		local n = b < 0x80 and 1 or b < 0xE0 and 2 or b < 0xF0 and 3 or 4
+		local code = n == 1 and b or n == 2 and b % 0x20 or n == 3 and b % 0x10 or b % 0x08
+		for k = 1, n - 1 do code = code * 0x40 + text:byte(i + k) % 0x40 end
+		local ch = text:sub(i, i + n - 1)
+		parts[#parts + 1] = (n == 1 and ch:find(keep)) and ch or ("&#%d;"):format(code)
+		i = i + n
+	end
+	if secret then
+		return wrap(table.concat(parts))
+	end
+	return table.concat(parts)
+end}
+local screenshotCalled = false
+function Screenshot()
+	shots = shots + 1
+	screenshotCalled = true -- what is on screen is written by the frame loop: this runs as addon code
+	pendingEvents[#pendingEvents + 1] = frameNo + 4
+end
+local function writeScreen()
+	secure()
+	for _, t in ipairs(strings) do
+		local p, visible = rawget(t, "parent"), true
+		while p do if rawget(p, "shown") == false then visible = false end p = rawget(p, "parent") end
+		local text = plain(t.text)
+		if visible and text and text ~= "" then
+			out:write(("SHOT %d %s\n"):format(shots, table.concat(t.color or {}, ",")), text, "\nEND\n")
+		end
+	end
+end
+
+local ns = {}
+asAddon(assert(loadfile(root .. "LibStub/LibStub.lua")), "LibExfiltrator", ns)
+asAddon(assert(loadfile(root .. "LibExfiltrator.lua")), "LibExfiltrator", ns)
+asAddon(assert(loadfile(root .. "TestData.lua")), "LibExfiltrator", ns)
+asAddon(assert(loadfile(root .. "Test.lua")), "LibExfiltrator", ns)
+local lib = LibStub("LibExfiltrator")
+
+-- the preview, with a capture of its own
+asAddon(SlashCmdList.LIBEXFILTRATOR, "50")
+secure()
+local preview = lib.ui.preview
+assert(preview and preview.shown and preview.capture:Count() == 2 * #ns.TestData.cases + 50, "preview did not open")
+assert(plain(preview.rows[1].text.text):find("^1%. "), "preview rows are not filled")
+asAddon(preview.slider.scripts.OnValueChanged, preview.slider)
+secure()
+assert(preview.checks[1] and preview.checks[1].checked == true and preview.checks[2].checked == false, "settings are not shown")
+-- the choice and the button in the row at the top
+assert(#preview.tools == 2 and preview.tools[1].shown and preview.tools[2].shown, "choice and button are not shown")
+local before = preview.capture:Count()
+asAddon(preview.tools[2].scripts.OnClick, preview.tools[2])
+assert(preview.capture:Count() == before + 10, "the button did not run")
+_G.MenuUtil = nil -- without a menu library a choice picks the next value
+asAddon(preview.tools[1].scripts.OnClick, preview.tools[1])
+assert(preview.capture.previewRows == 40 and #preview.rows >= 40, "the choice did not change the preview")
+-- a preview showing the end follows new records
+asAddon(function() preview.capture:Preview({atEnd = true}) end)
+secure()
+local atEnd = preview.slider.value
+asAddon(preview.tools[2].scripts.OnClick, preview.tools[2])
+for i = #timers, 1, -1 do asAddon(table.remove(timers, i).f) end -- the refresh it scheduled
+secure()
+assert(atEnd > 0 and preview.slider.value == atEnd + 10, "the preview does not follow new records")
+assert(#preview.modes == 2 and preview.modes[2].checked == true and preview.modes[1].checked == false, "binary is not the default export")
+asAddon(preview.modes[1].scripts.OnClick, preview.modes[1])
+assert(preview.plain == true and preview.modes[1].checked == true and preview.modes[2].checked == false, "choosing plain text does not stick")
+asAddon(preview.modes[2].scripts.OnClick, preview.modes[2])
+preview.checks[2].checked = true
+asAddon(preview.checks[2].scripts.OnClick, preview.checks[2])
+secure()
+print("preview: " .. preview.info.text .. " | " .. plain(preview.header.text):match("^[^\n]*") .. " | settings " .. #preview.checks .. " | row 2 secret: "
+	.. tostring(issecretvalue(preview.rows[2].text.text)))
+if os.getenv("SHOW_PREVIEW") then
+	asAddon(function() preview.slider.value = 0 lib.ui.refreshPreview(true) end)
+	secure()
+	for i = 1, 22 do print("  row: " .. plain(preview.rows[i].text.text)) end
+end
+preview.shown = false
+
+madeSecrets = 0
+asAddon(SlashCmdList.LIBEXFILTRATOR, arg[4] or "export 2000")
+-- two exports queued behind each other, then the test capture again as plain text
+local done = {}
+asAddon(function()
+	local second = lib:New("queued")
+	second:Add("one", 2, true, nil)
+	second:Write(function(ok, pages, problem) done[#done + 1] = tostring(ok) .. " " .. pages .. " " .. tostring(problem) end)
+	SlashCmdList.LIBEXFILTRATOR("plain " .. (arg[4] or "export 500"):match("%d+$"))
+end)
+local idle = 0
+while idle < 600 do
+	frameNo, now = frameNo + 1, now + 1 / 60
+	local busy = false
+	for i = #timers, 1, -1 do
+		if timers[i].at <= now then asAddon(table.remove(timers, i).f) busy = true end
+	end
+	for i = #pendingEvents, 1, -1 do
+		if pendingEvents[i] <= frameNo then
+			table.remove(pendingEvents, i)
+			for _, f in ipairs(frames) do
+				if f.scripts.OnEvent then asAddon(f.scripts.OnEvent, f, "SCREENSHOT_SUCCEEDED") end
+			end
+			busy = true
+		end
+	end
+	for _, f in ipairs(frames) do
+		if f.scripts.OnUpdate then asAddon(f.scripts.OnUpdate, f, 1 / 60) busy = true end
+	end
+	if screenshotCalled then
+		screenshotCalled = false
+		writeScreen()
+	end
+	idle = (busy or #timers > 0 or #pendingEvents > 0) and 0 or idle + 1
+end
+out:close()
+secure()
+print(("screenshots %d, format restored to %s, queued export: %s, font %s, secrets enforced: %s (%d made)"):format(shots, cvars.screenshotFormat,
+	tostring(done[1]), lib.fontFile, tostring(enforcing), madeSecrets))
