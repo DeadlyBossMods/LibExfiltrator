@@ -14,7 +14,7 @@ local lib = LibStub("LibExfiltrator")
 local capture = lib:New("label", {
 	-- all optional
 	header = function() return "My addon, " .. date() end,  -- plain text at the top of every screenshot; a string works too
-	headerFontSize = 14,                                    -- in pixels, like plainFontSize = 12
+	headerFontSize = 14,                                    -- in pixels
 	settings = {                                            -- controls for the preview window, each with an optional tooltip
 		{label = "Open after every fight", get = function() return db.open end, set = function(on) db.open = on end},  -- checkbox
 		{kind = "choice", values = {{value = 1, text = "Level 1"}, {value = 2, text = "Level 2"}},  -- values may be a function
@@ -22,19 +22,21 @@ local capture = lib:New("label", {
 		{kind = "button", label = "Clear", onClick = function() end, enabled = function() return true end},  -- label may be a function
 	},
 	onExport = function(ok, pages, problem) end,            -- after every export of this capture
-	previewWidth = 900, previewRows = 22,                   -- the preview window, which shows the header (or the label) at the top
-	uiEscapes = true,                                       -- the preview shows colours and textures in public strings
 })
 
 local number = capture:Add(GetTime(), "cast", UnitGUID(unit), spellID)  -- a record; returns its number
 capture:Add("target", lib.Max(UnitSpellTargetName(unit), 60))           -- a secret string of at most 60 drawn characters
 
-capture:Preview({atEnd = true})                      -- window: the records as text, the controls, an export button (binary or
-                                                     -- plain text); records added while it is open appear in it
-capture:PreviewShown()   capture:HidePreview()
-capture:Write(function(ok, pages, problem) end)      -- export without the window
-capture:Write(callback, {plain = true})              -- export as plain text, for people to read
-capture:Count()   capture:Pages(plain)   capture:Clear()
+capture:Write(function(ok, pages, problem) end)      -- export as screenshots for the decoder
+capture:Write(callback, {plain = true, fontSize = 12, singleLine = true, columns = 1})  -- as plain text, for people to read
+capture:Pages(options)                               -- how many screenshots a Write with these options takes
+
+-- a window with the header (or the label) at the top, the records as text, the controls and an export button (binary
+-- or plain text); records added while it is open appear in it
+capture:Preview({atEnd = true, width = 900, rows = 22,
+	uiEscapes = true,                                -- colours and textures in public strings show
+	plainText = {singleLine = true, columns = 1}})   -- the options of its plain-text export
+capture:PreviewShown()   capture:HidePreview()   capture:Count()   capture:Clear()
 capture:SetHeader(text, fontSize)   capture:AddSetting(setting)
 ```
 
@@ -43,7 +45,7 @@ capture:SetHeader(text, fontSize)   capture:AddSetting(setting)
 - **An export** covers the screen for one frame per screenshot, switches the screenshot format to PNG for its duration and restores it. Exports of several captures run one after the other. The window must be at least 616 px wide.
 - **Numbers** come back exactly: public ones with the fewest of 14 to 17 significant digits that do, secret ones with 17 (Forever 1.60.1 formats secret numbers with `%.17g`; a client that refused would get 14, as `tostring` writes them).
 - **The preview** is for the player: what is about to be exported, in plain text (secret values in orange), with the caller's controls: checkboxes at the bottom, choices (a menu of values) and buttons in a row at the top. After a control is used the preview is drawn again, so a caller can change the records or show another capture from it. A `|` in a secret string starts a UI escape there, as it would anywhere; in public strings it is shown as it is. What the settings do is up to the caller, e.g. opening the preview or exporting automatically after a fight.
-- **Plain text** is for players who want to see what they share before they upload a screenshot: the records as the dense format carries them, every value escaped the same way (only ASCII; everything but letters, digits, `-` and `.` as `&#<code point>;`), values separated by ` / `, in a monospace font (Fira Code), in columns, without colours, with the header and "page k of n". The decoder doesn't read these pages (they have no marker, so it skips them). Public records take the room they need; a record with secrets gets room for its bounds; a secret longer than its bound ends in "...". It takes far more screenshots than the dense format.
+- **Plain text** is for players who want to see what they share before they upload a screenshot: the records as the dense format carries them, every value escaped the same way (only ASCII; everything but letters, digits, `-` and `.` as `&#<code point>;`), values separated by ` / `, in a monospace font (Fira Code), in columns, without colours, with the header and "page k of n". The decoder doesn't read these pages (they have no marker, so it skips them). Public records take the room they need; a record with secrets gets room for its bounds; a secret longer than its bound ends in "...". It takes far more screenshots than the dense format. With `singleLine` every record is one row and nothing is reserved, so a page holds as many records as it has rows; a record too long for its row is cut off with "...", so the screenshot no longer shows all of it. `columns` sets the columns per page (default: as many of at least 600 px as fit).
 - **The header** is for whoever looks at the screenshot, not for the decoder: it is drawn as it is, in the game's standard font (characters that font lacks show as that client draws them). The top right corner of every page says how many pixels it takes, so the decoder skips it.
 
 To embed the library, load `LibStub`, then `LibExfiltrator.lua`; `LibExfiltrator.ttf`, `FiraCode-Regular.ttf` and `FiraCode-LICENSE.txt` have to be in the same folder.

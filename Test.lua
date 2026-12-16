@@ -71,7 +71,7 @@ SlashCmdList.LIBEXFILTRATOR = function(msg)
 			{kind = "choice", tooltip = "Demo: a choice between values.", values = {{value = "normal", text = "Size: normal"}, {value = "wide", text = "Size: wide"}},
 				get = function() return settings.size end, set = function(value)
 					settings.size = value
-					capture.previewWidth, capture.previewRows = value == "wide" and 1300 or 900, value == "wide" and 40 or 22
+					capture:Preview(value == "wide" and {width = 1300, rows = 40} or nil)
 				end},
 			{kind = "button", label = "Add 10 events", tooltip = "Demo: records added while the preview is open.", onClick = function()
 				local first = capture:Count() - 2 * #data.cases

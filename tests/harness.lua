@@ -159,7 +159,7 @@ asAddon(preview.tools[2].scripts.OnClick, preview.tools[2])
 assert(preview.capture:Count() == before + 10, "the button did not run")
 _G.MenuUtil = nil -- without a menu library a choice picks the next value
 asAddon(preview.tools[1].scripts.OnClick, preview.tools[1])
-assert(preview.capture.previewRows == 40 and #preview.rows >= 40, "the choice did not change the preview")
+assert(preview.options.rows == 40 and #preview.rows >= 40, "the choice did not change the preview")
 -- a preview showing the end follows new records
 asAddon(function() preview.capture:Preview({atEnd = true}) end)
 secure()
@@ -193,6 +193,17 @@ asAddon(function()
 	second:Add("one", 2, true, nil)
 	second:Write(function(ok, pages, problem) done[#done + 1] = tostring(ok) .. " " .. pages .. " " .. tostring(problem) end)
 	SlashCmdList.LIBEXFILTRATOR("plain " .. (arg[4] or "export 500"):match("%d+$"))
+	-- single-line plain text: one row per record, however long its bounds
+	local lines = lib:New("lines")
+	local wrapped = lib:New("wrapped")
+	for i = 1, 300 do
+		lines:Add(lib.Max(secretwrap("secret line " .. i), 1200))
+		wrapped:Add(lib.Max(secretwrap("secret line " .. i), 1200))
+	end
+	local single = lines:Pages({plain = true, singleLine = true, columns = 1})
+	local multi = wrapped:Pages({plain = true, columns = 1})
+	print(("plain text, 300 secret lines of bound 1200: %d screenshots in single-line mode, %d wrapped"):format(single, multi))
+	assert(single < multi and single <= 6, "single-line mode doesn't put one record per row")
 end)
 local idle = 0
 while idle < 600 do

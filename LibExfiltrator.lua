@@ -6,20 +6,24 @@
 --   local lib = LibStub("LibExfiltrator")
 --   local capture = lib:New("label", {                 -- everything in the table is optional
 --       header = "plain text" or function() return "plain text" end,   -- shown at the top of every screenshot
---       headerFontSize = 14, plainFontSize = 12,       -- in pixels
+--       headerFontSize = 14,                           -- in pixels
 --       settings = {{label = "...", tooltip = "...", get = function() return true end, set = function(on) end}},
 --       onExport = function(ok, pages, problem) end,   -- after every export of this capture
---       previewWidth = 900, previewRows = 22,          -- the preview window
---       uiEscapes = true,                              -- the preview shows colours and textures in public strings
 --   })
 --   local number = capture:Add(GetTime(), "cast", UnitGUID(unit), spellID)   -- strings, numbers, booleans, nil; secret or not
 --   capture:Add(lib.Max(name, 40))                     -- a secret string that takes at most 40 characters when drawn
---   capture:Preview({atEnd = true})                    -- a window with the records as text and an export button;
---                                                         records added while it is open appear in it
---   capture:PreviewShown()  capture:HidePreview()
---   capture:Write(function(ok, pages, problem) end)    -- export without the window
---   capture:Write(callback, {plain = true})             -- as plain text for people to read (the decoder can't)
---   capture:Count()  capture:Pages()  capture:Clear()
+--   capture:Write(function(ok, pages, problem) end)    -- export as screenshots for the decoder
+--   capture:Write(callback, {plain = true, fontSize = 12, singleLine = true, columns = 1})
+--                                                      -- as plain text for people to read (the decoder can't): wrapped
+--                                                         and complete, or with singleLine one row per record, cut off
+--                                                         with "..." where it doesn't fit; columns per page
+--   capture:Pages(options)                             -- screenshots a Write with these options takes
+--   capture:Preview({atEnd = true, width = 900, rows = 22, uiEscapes = true, plainText = {singleLine = true}})
+--                                                      -- a window with the records as text and an export button;
+--                                                         uiEscapes: colours and textures in public strings show;
+--                                                         plainText: the options its plain-text export uses.
+--                                                         Records added while it is open appear in it.
+--   capture:PreviewShown()  capture:HidePreview()  capture:Count()  capture:Clear()
 --
 -- Records live in memory only. An export covers the screen for one frame per screenshot.
 --
@@ -216,10 +220,6 @@ function lib:New(label, options)
 		records = {},
 		header = options.header,
 		headerFontSize = options.headerFontSize or 14,
-		plainFontSize = options.plainFontSize or 12,
-		previewWidth = options.previewWidth or 900,
-		previewRows = options.previewRows or 22,
-		uiEscapes = options.uiEscapes,
 		settings = {},
 		onExport = options.onExport,
 		secrets = 0,
@@ -611,7 +611,7 @@ end
 ---------------------------------------------------------------------------
 -- Plain text: the records in a monospace font, for people to read. Not for the decoder: these pages have no marker.
 ---------------------------------------------------------------------------
-local PLAIN_COLUMN_MIN, PLAIN_GAP, PLAIN_SPACING = 600, 24, 2
+local PLAIN_COLUMN_MIN, PLAIN_GAP, PLAIN_SPACING, PLAIN_FONT_SIZE = 600, 24, 2, 12
 local PLAIN_SAMPLE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
 
 -- Plain-text pages are drawn without anti-aliasing (MONOCHROME), so that they are easy to OCR
@@ -626,15 +626,16 @@ end
 
 -- Where every record goes, page by page: {{n = record, x, y, h}, ...}. Public records are measured; a record with
 -- secrets gets as many lines as its most characters could take, so a secret that is longer than its bound is cut off.
-local function planPlain(capture, w, h)
-	local size, measure = capture.plainFontSize, ui.measure
+-- options: Write's (fontSize, singleLine, columns)
+local function planPlain(capture, w, h, options)
+	local size, measure = options.fontSize or PLAIN_FONT_SIZE, ui.measure
 	setPlainFont(measure, size)
 	measure:SetWordWrap(false)
 	measure:SetText(PLAIN_SAMPLE)
 	local charWidth = (measure.GetUnboundedStringWidth and measure:GetUnboundedStringWidth() or measure:GetStringWidth()) / #PLAIN_SAMPLE
 	measure:SetText("Ag")
 	local lineHeight = ceil(measure:GetStringHeight())
-	local columns = max(1, floor((w - 2 * MARGIN_X + PLAIN_GAP) / (PLAIN_COLUMN_MIN + PLAIN_GAP)))
+	local columns = options.columns or max(1, floor((w - 2 * MARGIN_X + PLAIN_GAP) / (PLAIN_COLUMN_MIN + PLAIN_GAP)))
 	local columnWidth = floor((w - 2 * MARGIN_X - (columns - 1) * PLAIN_GAP) / columns)
 	local top = HEADER_Y
 	local human = headerText(capture)
@@ -658,7 +659,9 @@ local function planPlain(capture, w, h)
 		for i = 1, record.count do
 			secret = secret or record.tags[i] ~= record.tags[i]:lower() -- capital letters are secret values
 		end
-		if secret then
+		if options.singleLine then
+			height = lineHeight
+		elseif secret then
 			local characters = record.size + 2 * record.count + 8
 			height = max(1, ceil(characters * charWidth / columnWidth)) * lineHeight
 		else
@@ -685,7 +688,7 @@ local function planPlain(capture, w, h)
 	if #page > 0 or #pages == 0 then
 		pages[#pages + 1] = page
 	end
-	return {pages = pages, w = w, width = columnWidth, titleY = titleY, human = human}
+	return {pages = pages, w = w, size = size, width = columnWidth, titleY = titleY, human = human, singleLine = options.singleLine}
 end
 
 local function plainPage()
@@ -712,7 +715,7 @@ local function plainPage()
 end
 
 local function showPlain(page, capture, plan, index)
-	local size = capture.plainFontSize
+	local size = plan.size
 	if plan.human then
 		setHumanFont(page.human, capture.headerFontSize, PLAIN_FLAGS)
 		page.human:SetWidth(plan.w - 2 * MARGIN_X)
@@ -732,6 +735,8 @@ local function showPlain(page, capture, plan, index)
 			page.texts[i] = text
 		end
 		setPlainFont(text, size)
+		-- a single line ends in "..." where it is cut off
+		text:SetWordWrap(not plan.singleLine)
 		text:SetSize(plan.width, item.h)
 		text:ClearAllPoints()
 		text:SetPoint("TOPLEFT", page.frame, "TOPLEFT", item.x, -item.y)
@@ -761,12 +766,12 @@ local function windowLayout(capture)
 	return layout, w, h
 end
 
----How many screenshots an export takes in the window as it is now (nil if the window is too small)
----@param plain boolean? as plain text
-function Capture:Pages(plain)
+---How many screenshots a Write with these options takes in the window as it is now (nil if the window is too small)
+---@param options {plain: boolean?, fontSize: number?, singleLine: boolean?, columns: number?}?
+function Capture:Pages(options)
 	local layout, w, h = windowLayout(self)
-	if plain then
-		return #planPlain(self, w, h).pages
+	if options and options.plain then
+		return #planPlain(self, w, h, options).pages
 	end
 	if not layout then return nil end
 	return max(1, ceil(#planChunks(self.records, layout.chunkMax) / layout.pageChunks))
@@ -841,8 +846,8 @@ local function start(job)
 	if capture.secrets > 0 and not findSecretEscape() then
 		return "this client can't escape secret values (C_Intl.Transliterate)"
 	end
-	if job.plain then
-		local plain = planPlain(capture, w, h)
+	if job.options.plain then
+		local plain = planPlain(capture, w, h, job.options)
 		page, pageCount = plainPage(), #plain.pages
 		show = function(index)
 			showPlain(page, capture, plain, index)
@@ -933,9 +938,11 @@ end
 ---Exports the records as screenshots. callback(ok, pages, problem) is called when it is done; exports of several
 ---captures run one after the other.
 ---@param callback fun(ok: boolean, pages: number, problem: string?)?
----@param options {plain: boolean?}? plain: the records as plain text for people to read (the decoder can't)
+---@param options {plain: boolean?, fontSize: number?, singleLine: boolean?, columns: number?}? plain: the records as
+---plain text for people to read (the decoder can't), in fontSize pixels (12), one row per record with singleLine (cut
+---off with "..." where it doesn't fit) or else wrapped, in columns (as many of 600 px as fit)
 function Capture:Write(callback, options)
-	lib.queue[#lib.queue + 1] = {capture = self, callback = callback or function() end, plain = options and options.plain}
+	lib.queue[#lib.queue + 1] = {capture = self, callback = callback or function() end, options = options or {}}
 	pump()
 end
 
@@ -1070,7 +1077,7 @@ local function buildPreview()
 			if f.capture == capture then
 				f.status:SetText(ok and (pages == 1 and "1 screenshot saved" or pages .. " screenshots saved") or problem)
 			end
-		end, {plain = f.plain})
+		end, f.plain and f.plainOptions or nil)
 	end)
 	ui.preview = f
 end
@@ -1148,7 +1155,7 @@ local function tool(f, index)
 end
 
 local function layout(f, capture)
-	local width, rows = capture.previewWidth, capture.previewRows
+	local width, rows = f.options.width, f.options.rows
 	f:SetWidth(width)
 	f.header:SetWidth(width - 44) -- clear of the close button
 	local infoY = 10 + ceil(f.header:GetStringHeight()) + 4
@@ -1224,7 +1231,7 @@ function ui.refreshPreview(rowsOnly, atEnd)
 	local capture = f and f.capture
 	if not capture or not f:IsShown() then return end
 	local records = capture.records
-	local rows = capture.previewRows
+	local rows = f.options.rows
 	if not rowsOnly then
 		local _, oldMax = f.slider:GetMinMaxValues()
 		-- a preview that showed the end follows new records
@@ -1232,7 +1239,7 @@ function ui.refreshPreview(rowsOnly, atEnd)
 		for _, radio in ipairs(f.modes) do
 			radio:SetChecked(radio.plain == f.plain)
 		end
-		local pages = capture:Pages(f.plain)
+		local pages = capture:Pages(f.plain and f.plainOptions or nil)
 		local w, h = GetPhysicalScreenSize()
 		f.info:SetText((pages and ("%d records, %d %s at %dx%d"):format(#records, pages, pages == 1 and "screenshot" or "screenshots", w, h)
 			or ("%d records; the window is too small to export"):format(#records))
@@ -1250,7 +1257,7 @@ function ui.refreshPreview(rowsOnly, atEnd)
 		local r = f.rows[i]
 		local record = records[offset + i]
 		r.number, r.record = offset + i, record
-		r.text:SetText(record and recordText(offset + i, record, capture.uiEscapes) or "")
+		r.text:SetText(record and recordText(offset + i, record, f.options.uiEscapes) or "")
 	end
 end
 
@@ -1265,15 +1272,23 @@ function ui.scheduleRefresh(capture)
 	end)
 end
 
----Opens a window with the records as plain text, the capture's settings and an export button. options.atEnd: show
----the last records (and follow new ones) instead of the first.
----@param options {atEnd: boolean?}?
+---Opens a window with the records as plain text, the capture's settings and an export button. atEnd: show the last
+---records (and follow new ones) instead of the first; width and rows: its size (900, 22); uiEscapes: colours and
+---textures in public strings show; plainText: what its plain-text export uses (Write's options).
+---@param options {atEnd: boolean?, width: number?, rows: number?, uiEscapes: boolean?, plainText: table?}?
 function Capture:Preview(options)
 	if not UIParent then return end
 	if not ui.preview then
 		buildPreview()
 	end
 	local f = ui.preview
+	options = options or {}
+	f.options = {width = options.width or 900, rows = options.rows or 22, uiEscapes = options.uiEscapes}
+	f.plainOptions = {plain = true}
+	for key, value in pairs(options.plainText or {}) do
+		f.plainOptions[key] = value
+	end
+	f.plainOptions.plain = true
 	if f.capture ~= self then
 		f.status:SetText("")
 		f.slider:SetMinMaxValues(0, 0)
