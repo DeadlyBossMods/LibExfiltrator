@@ -54,7 +54,7 @@
 --   Screenshot: the picture is the frame Screenshot() is called in. The page is shown in that frame and hidden in the
 --     next. The file is named by the second and written later; two finished in the same second corrupt each other,
 --     so the next screenshot waits for the event and for the next second.
-local MAJOR, MINOR = "LibExfiltrator", 1
+local MAJOR, MINOR = "LibExfiltrator", 2
 local lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not lib then return end
 
@@ -169,13 +169,60 @@ local function numberText(value)
 	return text
 end
 
+-- Plain text in single-line mode doesn't wrap, so spaces and punctuation can stay: only characters beyond printable
+-- ASCII, and "|", are escaped. Tried in this order, like ESCAPES.
+local LINE_ESCAPES = {
+	{id = "[^\\u0020-\\u007B\\u007D\\u007E] Any-Hex/XML10", sample = "a b-c.|d\195\169", result = "a b-c.&#124;d&#233;"},
+	{id = "[^\\ -\\{\\}\\~] Any-Hex/XML10", sample = "a b-c.|d\195\169", result = "a b-c.&#124;d&#233;"},
+}
+local lineEscape -- the entry of LINE_ESCAPES in use, false if none works
+
+local function findLineEscape()
+	if lineEscape == nil then
+		lineEscape = false
+		if C_Intl and C_Intl.Transliterate then
+			for _, escape in ipairs(LINE_ESCAPES) do
+				local ok, result = pcall(C_Intl.Transliterate, escape.sample, escape.id)
+				if ok and result == escape.result then
+					lineEscape = escape
+					break
+				end
+			end
+		end
+	end
+	return lineEscape
+end
+
+local function escapeLine(text)
+	return (text:gsub("[^\032-\123\125\126]+", codePoints))
+end
+
+-- A public string with escape(), but its colour codes (|cAARRGGBB, |r) kept, so that they show
+local function keepColors(text, escape)
+	local out, i, length = {}, 1, #text
+	while i <= length do
+		local code = text:match("^|c%x%x%x%x%x%x%x%x", i) or text:match("^|r", i)
+		if code then
+			out[#out + 1] = code
+			i = i + #code
+		else
+			local bar = text:find("|", i + 1, true)
+			local stop = bar and bar - 1 or length
+			out[#out + 1] = escape(text:sub(i, stop))
+			i = stop + 1
+		end
+	end
+	return table.concat(out)
+end
+
 -- A secret value as it is drawn: a secret string
-local function escapeSecret(value)
+local function escapeSecret(value, singleLine)
 	if type(value) == "number" then
 		local ok, text = pcall(string.format, "%.17g", value)
 		value = ok and text or tostring(value)
 	end
-	local text = C_Intl.Transliterate(tostring(value), secretEscape.id)
+	local id = singleLine and findLineEscape() and lineEscape.id or secretEscape.id
+	local text = C_Intl.Transliterate(tostring(value), id)
 	-- nil is what an empty string may give; a secret can't be compared, and isn't nil
 	if not issecretvalue(text) and text == nil then
 		return ""
@@ -230,7 +277,8 @@ function lib:New(label, options)
 	return capture
 end
 
----Appends a record: any number of strings, numbers, booleans and nils, secret or not. Returns its number.
+---Appends a record: any number of strings, numbers, booleans and nils, secret or not. Returns its number, or nil and
+---the problem if it is too long to export (values of other types are an error).
 function Capture:Add(...)
 	local count = select("#", ...)
 	if count == 0 then
@@ -266,7 +314,7 @@ function Capture:Add(...)
 	-- with a type letter and a separator per value
 	size = size + 2 * count
 	if size > RECORD_MAX then
-		error(("LibExfiltrator: a record of up to %d characters is too long (%d at most)"):format(size, RECORD_MAX), 2)
+		return nil, ("a record of up to %d characters is too long (%d at most)"):format(size, RECORD_MAX)
 	end
 	local records = self.records
 	-- size: the most characters the record takes when drawn
@@ -587,21 +635,25 @@ end
 
 -- A record as the plain-text export shows it: every value escaped as the dense format draws it (ASCII only), with
 -- " / " between values. Escaped values contain no spaces, so the separator can't be mistaken for part of one.
-local function plainRecordText(number, record)
+-- Colours as in the preview: secret values in SECRET_COLOR, nil and empty strings grey, and the colour codes of public
+-- strings. Textures and other UI escapes stay escaped, so the pages are easy to OCR. singleLine: escaped as for a row
+-- that doesn't wrap (LINE_ESCAPES), else as the dense format draws it.
+local function plainRecordText(number, record, singleLine)
+	local escape = singleLine and escapeLine or escapePublic
 	local line = number .. "."
 	for i = 1, record.count do
 		local value, tag = record.values[i], record.tags[i]
 		local text
 		if tag == "z" then
-			text = "nil"
+			text = NIL_COLOR .. "nil|r"
 		elseif tag == "s" then
-			text = value == "" and "\"\"" or escapePublic(value)
+			text = value == "" and NIL_COLOR .. "\"\"|r" or keepColors(value, escape)
 		elseif tag == "n" then
-			text = escapePublic(numberText(value))
+			text = escape(numberText(value))
 		elseif tag == "b" then
 			text = tostring(value)
 		else
-			text = escapeSecret(value)
+			text = SECRET_COLOR .. escapeSecret(value, singleLine) .. "|r"
 		end
 		line = line .. (i == 1 and " " or " / ") .. text
 	end
@@ -740,7 +792,7 @@ local function showPlain(page, capture, plan, index)
 		text:SetSize(plan.width, item.h)
 		text:ClearAllPoints()
 		text:SetPoint("TOPLEFT", page.frame, "TOPLEFT", item.x, -item.y)
-		text:SetText(plainRecordText(item.n, capture.records[item.n]))
+		text:SetText(plainRecordText(item.n, capture.records[item.n], plan.singleLine))
 		text:Show()
 	end
 	for i = #items + 1, #page.texts do
@@ -779,6 +831,17 @@ end
 
 local pump
 
+-- callbacks: the job never started (cancelled in the queue), so there is nothing to undo
+local function report(job, ok, problem)
+	local pages = ok and job.pageCount or 0
+	for _, callback in ipairs({job.callback, job.capture.onExport}) do
+		local called, err = pcall(callback, ok, pages, problem)
+		if not called then
+			print(PREFIX .. "error in an export callback: " .. tostring(err))
+		end
+	end
+end
+
 local function finish(job, ok, problem)
 	local driver = ui.driver
 	if driver then
@@ -797,13 +860,7 @@ local function finish(job, ok, problem)
 		SetCVar("screenshotFormat", job.previousFormat)
 	end
 	lib.running = nil
-	local pages = ok and job.pageCount or 0
-	for _, callback in ipairs({job.callback, job.capture.onExport}) do
-		local called, err = pcall(callback, ok, pages, problem)
-		if not called then
-			print(PREFIX .. "error in an export callback: " .. tostring(err))
-		end
-	end
+	report(job, ok, problem)
 	pump()
 end
 
@@ -905,6 +962,8 @@ local function start(job)
 			if GetTime() - called > 10 then
 				finish(job, false, "no screenshot result after 10 s")
 			end
+		elseif job.cancelled then
+			finish(job, false, "cancelled")
 		elseif time() > lastShotSecond then
 			index = index + 1
 			if index > pageCount then
@@ -932,6 +991,21 @@ function pump()
 		if not ok or problem then
 			finish(job, false, tostring(problem))
 		end
+	end
+end
+
+---Stops this capture's exports: queued ones don't start, a running one stops before its next screenshot. Their callbacks
+---get (false, 0, "cancelled").
+function Capture:CancelWrite()
+	for i = #lib.queue, 1, -1 do
+		local job = lib.queue[i]
+		if job.capture == self then
+			table.remove(lib.queue, i)
+			report(job, false, "cancelled")
+		end
+	end
+	if lib.running and lib.running.capture == self then
+		lib.running.cancelled = true
 	end
 end
 
@@ -1061,7 +1135,7 @@ local function buildPreview()
 		radio:SetPoint("RIGHT", label, "LEFT", -2, 0)
 		-- the label is part of the button: clicking it selects the option too
 		radio:SetHitRectInsets(0, -(label:GetStringWidth() + 2), 0, 0)
-		radio.plain = mode.plain
+		radio.plain, radio.label = mode.plain, label
 		radio:SetScript("OnClick", function(self)
 			f.plain = self.plain
 			ui.refreshPreview()
@@ -1208,13 +1282,24 @@ local function layout(f, capture)
 		r:SetSize(width - 44, ROW_H)
 		r:SetShown(index <= rows)
 	end
-	-- the caller's checkboxes at the bottom left
+	-- the caller's checkboxes on the export row, left to right; those that don't fit next to the export controls go on
+	-- rows above it
+	local exportWidth = f.export:GetWidth()
+	for _, radio in ipairs(f.modes) do
+		exportWidth = exportWidth + 16 + radio:GetWidth() + 2 + radio.label:GetStringWidth()
+	end
+	local room, left, extraRows = width - 22 - exportWidth - 16, 10, 0
 	for index, setting in ipairs(checks) do
 		local box = check(f, index)
 		box.setting = setting
 		box.label:SetText(setting.label or "")
+		local boxWidth = box:GetWidth() + 2 + box.label:GetStringWidth() + 16
+		if left > 10 and left + boxWidth > 10 + room then
+			extraRows, left, room = extraRows + 1, 10, width - 20
+		end
 		box:ClearAllPoints()
-		box:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 10, 40 + (#checks - index) * 22)
+		box:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", left, 10 + extraRows * 22)
+		left = left + boxWidth
 		local ok, on = pcall(setting.get)
 		box:SetChecked(ok and on and true or false)
 		box:Show()
@@ -1222,7 +1307,7 @@ local function layout(f, capture)
 	for index = #checks + 1, #f.checks do
 		f.checks[index]:Hide()
 	end
-	f:SetHeight(top + rows * ROW_H + 8 + #checks * 22 + 40)
+	f:SetHeight(top + rows * ROW_H + 8 + extraRows * 22 + 46)
 end
 
 -- rowsOnly: the scroll position changed, nothing else. atEnd: scroll to the last records.

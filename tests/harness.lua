@@ -20,9 +20,9 @@ local function object(kind)
 	local self = {kind = kind, shown = true, scripts = {}}
 	return setmetatable(self, {__index = function(_, key)
 		if key == "SetText" then return function(o, text) o.text = text end end
-		if key == "GetText" then return function(o) return o.text end end
+		if key == "GetText" then return function(o) return rawget(o, "text") end end
 		if key == "SetFont" then return function(o, file, size) o.font = file; o.size = size; return true end end
-		if key == "GetFont" then return function(o) return o.font, o.size, "" end end
+		if key == "GetFont" then return function(o) return rawget(o, "font"), rawget(o, "size"), "" end end
 		if key == "SetFontObject" then return function(o, f) o.font = type(f) == "table" and f.font or f end end
 		if key == "CreateFontString" then return function(o) local t = object("FontString"); t.parent = o; strings[#strings + 1] = t; return t end end
 		if key == "CreateTexture" then return function() return object("Texture") end end
@@ -37,12 +37,12 @@ local function object(kind)
 		if key == "SetValue" then return function(o, v) o.value = v end end
 		if key == "SetWidth" then return function(o, v) o.width = v end end
 		if key == "SetSize" then return function(o, w, h) o.width, o.height = w, h end end
-		if key == "GetWidth" then return function(o) return o.width or 0 end end
+		if key == "GetWidth" then return function(o) return rawget(o, "width") or 0 end end
 		if key == "SetMinMaxValues" then return function(o, a, b) o.minValue, o.maxValue = a, b end end
-		if key == "GetMinMaxValues" then return function(o) return o.minValue or 0, o.maxValue or 0 end end
-		if key == "GetValue" then return function(o) return o.value or 0 end end
+		if key == "GetMinMaxValues" then return function(o) return rawget(o, "minValue") or 0, rawget(o, "maxValue") or 0 end end
+		if key == "GetValue" then return function(o) return rawget(o, "value") or 0 end end
 		if key == "SetChecked" then return function(o, v) o.checked = v end end
-		if key == "GetChecked" then return function(o) return o.checked end end
+		if key == "GetChecked" then return function(o) return rawget(o, "checked") end end
 		if key == "SetTextColor" then return function(o, ...) o.color = {...} end end
 		return function() end
 	end})
@@ -102,7 +102,7 @@ _G.C_Intl = {Transliterate = function(text, id)
 		text = vm.secretunwrap(text)
 		vm.setstacktaint("LibExfiltrator")
 	end
-	local keep = id:find("0-9.\\-", 1, true) and "^[%w%.%-]$" or id:find("\\-", 1, true) and "^[%w%-]$" or "^%w$"
+	local keep = id:find("u0020", 1, true) and "^[ -{}~]$" or id:find("0-9.\\-", 1, true) and "^[%w%.%-]$" or id:find("\\-", 1, true) and "^[%w%-]$" or "^%w$"
 	local parts, i = {}, 1
 	while i <= #text do
 		local b = text:byte(i)
@@ -193,6 +193,7 @@ asAddon(function()
 	second:Add("one", 2, true, nil)
 	second:Write(function(ok, pages, problem) done[#done + 1] = tostring(ok) .. " " .. pages .. " " .. tostring(problem) end)
 	SlashCmdList.LIBEXFILTRATOR("plain " .. (arg[4] or "export 500"):match("%d+$"))
+	SlashCmdList.LIBEXFILTRATOR("lines " .. (arg[4] or "export 500"):match("%d+$"))
 	-- single-line plain text: one row per record, however long its bounds
 	local lines = lib:New("lines")
 	local wrapped = lib:New("wrapped")

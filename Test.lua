@@ -2,6 +2,7 @@
 --   /exfil [events]               the test capture in the preview window (500 events by default)
 --   /exfil export [events|full]   the same, exported right away ("full": about as many events as one screenshot holds)
 --   /exfil plain [events]         the same, exported as plain text
+--   /exfil lines [events]         the same, as plain text with one row per record
 -- The capture: every case in TestData.lua (scripts, separators, escapes, numbers, booleans, nils) once with public
 -- values and once with secret ones, then events like a boss mod's. tools/decode.py --test checks the screenshots;
 -- both sides take the content from tests/cases.py.
@@ -54,7 +55,7 @@ SlashCmdList.LIBEXFILTRATOR = function(msg)
 	for word in (msg or ""):lower():gmatch("%S+") do
 		words[#words + 1] = word
 	end
-	local export = words[1] == "export" and "dense" or words[1] == "plain" and "plain"
+	local export = words[1] == "export" and "dense" or (words[1] == "plain" or words[1] == "lines") and words[1]
 	local count = words[export and 2 or 1]
 	local capture
 	capture = lib:New("test", {
@@ -116,7 +117,7 @@ SlashCmdList.LIBEXFILTRATOR = function(msg)
 		addEvent(capture, i)
 	end
 	if export then
-		capture:Write(nil, {plain = export == "plain"})
+		capture:Write(nil, export ~= "dense" and {plain = true, singleLine = export == "lines", columns = export == "lines" and 1 or nil} or nil)
 	else
 		capture:Preview()
 	end

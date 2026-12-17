@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Decode LibExfiltrator screenshots (format "LEX1", see LibExfiltrator.lua) back into records.
 
-  python3 -I tools/decode.py [page.png ...]      records as JSON lines; without files: the newest capture in the
-                                                 screenshots folder (LEX_SCREENSHOTS, default the WoW Forever
-                                                 client's on macOS or Windows)
+  python3 -I tools/decode.py [--partial] [page.png ...]   records as JSON lines; without files: the newest capture in
+                                                 the screenshots folder (LEX_SCREENSHOTS, default the WoW Forever
+                                                 client's on macOS or Windows). The pages given must all belong
+                                                 to one capture.
   python3 -I tools/decode.py --test [page.png ...]  check a capture made by /exfil against the test's generator
-  python3 -I tools/decode.py --render DIR [WxH] [events] [header pixels]   draw the test capture as the decoder expects
-                                                 it (self-test)
+  python3 -I tools/decode.py --render DIR [WxH] [events] [header pixels] [capture id]   draw the test capture as the
+                                                 decoder expects it (self-test)
 
 Output: {"capture": id, "label": ..., "record": n, "values": [...], "secret": [true/false per value]}.
-Problems (pages missing, chunks cut off, records missing) go to stderr and give exit status 1.
+Problems (pages missing, chunks cut off, records missing, pages of several captures) go to stderr and give exit
+status 1; then no records are printed, unless --partial asks for those that could be read.
 Needs Pillow.
 """
 import glob
@@ -301,8 +303,13 @@ def decode_capture(paths):
 			pages.append(decoded)
 	if not pages:
 		return [], problems, []
-	newest = pages[-1]["id"]
-	pages = sorted((p for p in pages if p["id"] == newest), key=lambda p: p["page"])
+	captures = {}
+	for page in pages:
+		captures.setdefault(page["id"], []).append(os.path.basename(page["path"]))
+	if len(captures) > 1:
+		listed = "; ".join(f"{capture} ({', '.join(files)})" for capture, files in captures.items())
+		return [], problems + [f"the screenshots belong to {len(captures)} captures, give the pages of one: {listed}"], []
+	pages = sorted(pages, key=lambda p: p["page"])
 	present = {p["page"] for p in pages}
 	for number in range(1, pages[0]["pages"] + 1):
 		if number not in present:
@@ -334,23 +341,30 @@ def decode_capture(paths):
 	return records, problems, pages
 
 
+# what decode_page says of a screenshot that isn't a capture page at all; anything else is a damaged one
+NOT_A_CAPTURE = ("too small to be a capture page", "no capture marker in the top right corner")
+
+
 def newest_capture():
-	"""The files of the newest capture in the screenshots folder."""
+	"""(files of the newest capture in the screenshots folder, problems): screenshots newer than it that can't be read
+	or look like damaged capture pages are problems, since they may belong to a newer capture."""
 	files = sorted(glob.glob(os.path.join(SCREENSHOTS, "*.png")), key=os.path.getmtime)[-40:]
-	found = []
+	found, problems = [], []
 	for path in reversed(files):
 		try:
 			decoded = decode_page(Page(path))
-		except OSError:
-			continue
+		except OSError as error:
+			decoded = f"can't be read: {error}"
 		if isinstance(decoded, str):
 			if found:
 				break
+			if decoded not in NOT_A_CAPTURE:
+				problems.append(f"{os.path.basename(path)} is newer than the capture decoded and {decoded}")
 			continue
 		if found and decoded["id"] != found[0][1]:
 			break
 		found.append((path, decoded["id"]))
-	return [path for path, _ in reversed(found)]
+	return [path for path, _ in reversed(found)], problems
 
 
 # --- the test capture (tests/cases.py, Test.lua) ---
@@ -517,7 +531,7 @@ class Canvas:
 		image.save(path)
 
 
-def render(directory, size, events, reserved):
+def render(directory, size, events, reserved, capture_id="sim1"):
 	"""The pages of the test capture with `events` events, with `reserved` pixels of stand-in for a caller's header."""
 	layout = Layout(size[0], size[1], reserved)
 	os.makedirs(directory, exist_ok=True)
@@ -527,7 +541,7 @@ def render(directory, size, events, reserved):
 		canvas = Canvas(layout)
 		shown = chunks[(page - 1) * layout.page_chunks:page * layout.page_chunks]
 		canvas.text(layout.marker_x, HEADER_Y, [f"LEXT{reserved:04d}"])
-		canvas.text(MARGIN_X, layout.header_y, [f"LEX1/sim1/{page}/{page_count}/{(page - 1) * layout.page_chunks + 1}/{len(shown)}/{len(LAYERS)}/"
+		canvas.text(MARGIN_X, layout.header_y, [f"LEX1/{capture_id}/{page}/{page_count}/{(page - 1) * layout.page_chunks + 1}/{len(shown)}/{len(LAYERS)}/"
 			f"{layout.w}x{layout.h}/{escape('test')};"])
 		# ordinary text is anti-aliased: grey and white pixels anywhere in the band, short of the marker
 		for y in range(HEADER_Y, reserved - 2):
@@ -547,20 +561,25 @@ def render(directory, size, events, reserved):
 def main(argv):
 	if argv[:1] == ["--render"]:
 		size = tuple(int(n) for n in argv[2].split("x")) if len(argv) > 2 else (1920, 1080)
-		render(argv[1], size, int(argv[3]) if len(argv) > 3 else 500, int(argv[4]) if len(argv) > 4 else 0)
+		render(argv[1], size, int(argv[3]) if len(argv) > 3 else 500, int(argv[4]) if len(argv) > 4 else 0,
+			argv[5] if len(argv) > 5 else "sim1")
 		return 0
 	testing = argv[:1] == ["--test"]
-	paths = argv[1:] if testing else argv
+	partial = "--partial" in argv
+	paths = [arg for arg in argv[1 if testing else 0:] if arg != "--partial"]
+	found = []
 	if not paths:
-		paths = newest_capture()
+		paths, found = newest_capture()
 		if not paths:
 			print("no capture among the newest screenshots", file=sys.stderr)
 			return 1
 	if testing:
 		return test(paths)
 	records, problems, _ = decode_capture(paths)
-	for record in records:
-		print(json.dumps(record, ensure_ascii=False))
+	problems = found + problems
+	if partial or not problems:
+		for record in records:
+			print(json.dumps(record, ensure_ascii=False))
 	for problem in problems:
 		print(problem, file=sys.stderr)
 	return 1 if problems else 0

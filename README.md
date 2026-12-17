@@ -24,7 +24,8 @@ local capture = lib:New("label", {
 	onExport = function(ok, pages, problem) end,            -- after every export of this capture
 })
 
-local number = capture:Add(GetTime(), "cast", UnitGUID(unit), spellID)  -- a record; returns its number
+local number = capture:Add(GetTime(), "cast", UnitGUID(unit), spellID)  -- a record; returns its number, or nil and the
+                                                                        -- problem if it is too long to export
 capture:Add("target", lib.Max(UnitSpellTargetName(unit), 60))           -- a secret string of at most 60 drawn characters
 
 capture:Write(function(ok, pages, problem) end)      -- export as screenshots for the decoder
@@ -37,6 +38,7 @@ capture:Preview({atEnd = true, width = 900, rows = 22,
 	uiEscapes = true,                                -- colours and textures in public strings show
 	plainText = {singleLine = true, columns = 1}})   -- the options of its plain-text export
 capture:PreviewShown()   capture:HidePreview()   capture:Count()   capture:Clear()
+capture:CancelWrite()                                -- stop this capture's exports: queued ones and the rest of a running one
 capture:SetHeader(text, fontSize)   capture:AddSetting(setting)
 ```
 
@@ -45,7 +47,7 @@ capture:SetHeader(text, fontSize)   capture:AddSetting(setting)
 - **An export** covers the screen for one frame per screenshot, switches the screenshot format to PNG for its duration and restores it. Exports of several captures run one after the other. The window must be at least 616 px wide.
 - **Numbers** come back exactly: public ones with the fewest of 14 to 17 significant digits that do, secret ones with 17 (Forever 1.60.1 formats secret numbers with `%.17g`; a client that refused would get 14, as `tostring` writes them).
 - **The preview** is for the player: what is about to be exported, in plain text (secret values in orange), with the caller's controls: checkboxes at the bottom, choices (a menu of values) and buttons in a row at the top. After a control is used the preview is drawn again, so a caller can change the records or show another capture from it. A `|` in a secret string starts a UI escape there, as it would anywhere; in public strings it is shown as it is. What the settings do is up to the caller, e.g. opening the preview or exporting automatically after a fight.
-- **Plain text** is for players who want to see what they share before they upload a screenshot: the records as the dense format carries them, every value escaped the same way (only ASCII; everything but letters, digits, `-` and `.` as `&#<code point>;`), values separated by ` / `, in a monospace font (Fira Code), in columns, without colours, with the header and "page k of n". The decoder doesn't read these pages (they have no marker, so it skips them). Public records take the room they need; a record with secrets gets room for its bounds; a secret longer than its bound ends in "...". It takes far more screenshots than the dense format. With `singleLine` every record is one row and nothing is reserved, so a page holds as many records as it has rows; a record too long for its row is cut off with "...", so the screenshot no longer shows all of it. `columns` sets the columns per page (default: as many of at least 600 px as fit).
+- **Plain text** is for players who want to see what they share before they upload a screenshot: the records as the dense format carries them, every value escaped the same way (only ASCII; everything but letters, digits, `-` and `.` as `&#<code point>;`), values separated by ` / `, in a monospace font (Fira Code) without anti-aliasing, in columns, with the header and "page k of n". Colours are as in the preview: secret values orange, `nil` grey, colour codes in public strings shown; textures and other UI escapes stay escaped, so the pages are easy to OCR. The decoder doesn't read these pages (they have no marker, so it skips them). Public records take the room they need; a record with secrets gets room for its bounds; a secret longer than its bound ends in "...". It takes far more screenshots than the dense format. With `singleLine` every record is one row and nothing is reserved, so a page holds as many records as it has rows; a record too long for its row is cut off with "...", so the screenshot no longer shows all of it. A row never wraps, so it escapes less: only what isn't printable ASCII, and `|`. `columns` sets the columns per page (default: as many of at least 600 px as fit).
 - **The header** is for whoever looks at the screenshot, not for the decoder: it is drawn as it is, in the game's standard font (characters that font lacks show as that client draws them). The top right corner of every page says how many pixels it takes, so the decoder skips it.
 
 To embed the library, load `LibStub`, then `LibExfiltrator.lua`; `LibExfiltrator.ttf`, `FiraCode-Regular.ttf` and `FiraCode-LICENSE.txt` have to be in the same folder.
@@ -64,7 +66,7 @@ prints one JSON object per record:
 {"capture": "6941a3f01", "label": "label", "record": 17, "values": [1234.56, "cast", "Creature-0-...", 12345], "secret": [false, false, true, true]}
 ```
 
-Missing pages, cut-off chunks and missing records are reported on stderr, with exit status 1. `LEX_SCREENSHOTS` sets the screenshots folder.
+Missing pages, cut-off chunks, missing records and pages of more than one capture are reported on stderr, with exit status 1; then nothing is printed unless `--partial` asks for the records that could be read. Without files it decodes the newest capture, and reports newer screenshots that look like damaged capture pages. `LEX_SCREENSHOTS` sets the screenshots folder.
 
 ## Test
 

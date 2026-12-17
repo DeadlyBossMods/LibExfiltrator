@@ -19,4 +19,17 @@ for config in "1920 1080 500" "1717 931 15000" "1280 720 50"; do
 done
 "$PYTHON" tools/decode.py --render "$work/pages" 1717x931 15000 52
 "$PYTHON" tools/decode.py --test "$work"/pages/*.png
+# the decoder refuses pages of two captures, and prints nothing of an incomplete capture unless asked to
+"$PYTHON" tools/decode.py --render "$work/other" 1717x931 50 52 sim2 >/dev/null
+if "$PYTHON" tools/decode.py "$work/pages/page1.png" "$work/other/page1.png" >"$work/out" 2>"$work/err"; then
+	echo "pages of two captures were decoded as one"; exit 1
+fi
+grep -q "2 captures" "$work/err" && [[ ! -s "$work/out" ]] || { echo "pages of two captures: wrong message or output"; cat "$work/err"; exit 1; }
+if "$PYTHON" tools/decode.py "$work/pages/page1.png" >"$work/out" 2>"$work/err"; then
+	echo "an incomplete capture was decoded without complaint"; exit 1
+fi
+[[ ! -s "$work/out" ]] || { echo "an incomplete capture printed records"; exit 1; }
+"$PYTHON" tools/decode.py --partial "$work/pages/page1.png" >"$work/out" 2>/dev/null || true
+[[ -s "$work/out" ]] || { echo "--partial printed nothing"; exit 1; }
+echo "decoder: refuses two captures, prints an incomplete one only with --partial"
 echo "all tests passed"
