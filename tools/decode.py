@@ -221,8 +221,9 @@ def typed(field):
 	return value, tag.isupper()
 
 
-def decode_page(page):
-	"""A dict for a capture page (header fields, layout, chunks, calibration notes), or a string saying why not."""
+def decode_page(page, header_only=False):
+	"""A dict for a capture page (header fields, layout, chunks, calibration notes), or a string saying why not.
+	With header_only, only the header fields: id, label, page and pages."""
 	plain = Layout(*page.size)
 	if not plain.ok:
 		return "too small to be a capture page"
@@ -244,6 +245,8 @@ def decode_page(page):
 		return f"the page has {header[6]} layers, this decoder knows {len(LAYERS)}"
 	if header[7] != f"{layout.w}x{layout.h}":
 		return f"drawn for a window of {header[7]}, but the screenshot is {layout.w}x{layout.h} (scaled?)"
+	if header_only:
+		return dict(path=page.path, header=header, id=header[1], page=int(header[2]), pages=int(header[3]), label=header[8])
 	# calibration: the colour of every combination of layers, from where it is drawn
 	texts = [[[glyph(ord(ch)) for ch in line] for line in calibration_lines(level, layout)] for level in range(1, len(LAYERS) + 1)]
 	seen = {}
@@ -531,18 +534,19 @@ class Canvas:
 		image.save(path)
 
 
-def render(directory, size, events, reserved, capture_id="sim1"):
-	"""The pages of the test capture with `events` events, with `reserved` pixels of stand-in for a caller's header."""
+def render(directory, size, events, reserved, capture_id="sim1", records=None, label="test"):
+	"""The pages of the test capture with `events` events, with `reserved` pixels of stand-in for a caller's header.
+	records: other records instead, as (values, secret flags, bounds) (see tests/cases.py)."""
 	layout = Layout(size[0], size[1], reserved)
 	os.makedirs(directory, exist_ok=True)
-	chunks = chunk_texts(test_cases().records(events), layout.chunk_max)
+	chunks = chunk_texts(records if records is not None else test_cases().records(events), layout.chunk_max)
 	page_count = max(1, -(-len(chunks) // layout.page_chunks))
 	for page in range(1, page_count + 1):
 		canvas = Canvas(layout)
 		shown = chunks[(page - 1) * layout.page_chunks:page * layout.page_chunks]
 		canvas.text(layout.marker_x, HEADER_Y, [f"LEXT{reserved:04d}"])
 		canvas.text(MARGIN_X, layout.header_y, [f"LEX1/{capture_id}/{page}/{page_count}/{(page - 1) * layout.page_chunks + 1}/{len(shown)}/{len(LAYERS)}/"
-			f"{layout.w}x{layout.h}/{escape('test')};"])
+			f"{layout.w}x{layout.h}/{escape(label)};"])
 		# ordinary text is anti-aliased: grey and white pixels anywhere in the band, short of the marker
 		for y in range(HEADER_Y, reserved - 2):
 			for x in range(MARGIN_X, layout.marker_x - 16):
@@ -554,7 +558,7 @@ def render(directory, size, events, reserved, capture_id="sim1"):
 		for index, chunk in enumerate(shown):
 			canvas.text(MARGIN_X, layout.top + index % layout.slots * layout.chunk_lines * LINE, wrap(chunk, layout.line_chars)[:layout.chunk_lines],
 				LAYERS, index // layout.slots)
-		canvas.save(os.path.join(directory, f"page{page}.png"))
+		canvas.save(os.path.join(directory, f"{capture_id}-page{page}.png" if records is not None else f"page{page}.png"))
 	print(f"wrote {page_count} pages to {directory}; {layout.describe()}; {len(chunks)} chunks")
 
 
