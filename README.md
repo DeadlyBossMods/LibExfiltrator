@@ -1,10 +1,15 @@
 # LibExfiltrator
 
-A World of Warcraft library that gets values out of the game as screenshots, secret values included.
+A World of Warcraft library to extract secret values from the game via screenshots.
 
-Addon code can't read secret values, compare them or save them, but it can draw them. LibExfiltrator draws records in a font whose glyphs are bit patterns, takes a screenshot, and `tools/decode.py` reads the records back from the picture. A 1920x1080 screenshot holds about 2 million characters; larger windows hold more.
+Addon code can't read secret values, compare them or save them, but it can draw them. LibExfiltrator draws records in a font whose glyphs are bit patterns, takes a screenshot, and `tools/decode.py` reads the records back from the picture.
 
-Tested on World of Warcraft: Forever 1.60.1 on macOS and Windows. It relies on how that client renders text, blends colours and takes screenshots; see the comment at the top of `LibExfiltrator.lua`. The two systems blend colours differently; every page carries a calibration chart, so the decoder reads the colours from the screenshot instead of assuming either.
+LibExfiltrator stores about one byte per pixel, that's 2 MiB for a 1920x1080 screenshot, here's what that looks like:
+
+![](./example.png)
+
+Tested on World of Warcraft: Forever 1.60.1 on macOS and Windows. It relies on how that client renders text, blends colours and takes screenshots; see the comment at the top of `LibExfiltrator.lua`. The two systems blend colours differently, to avoid surprises we include a calibration chart and limit ourselves to 512 different colors per pixel which yields a 4 bit minimum difference on the tested systems.
+
 
 ## Use
 
