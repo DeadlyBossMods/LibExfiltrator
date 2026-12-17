@@ -55,6 +55,9 @@ tinsert, date, strmatch = table.insert, os.date, string.match
 _G.debugstack = function() return "[Interface/AddOns/LibExfiltrator/LibExfiltrator.lua]:1: in main chunk" end
 function GetPhysicalScreenSize() return SW, SH end
 function GetTime() return now end
+-- Every call takes a millisecond, so preparing a page takes several frames
+local profileMs = 0
+function debugprofilestop() profileMs = profileMs + 1 return profileMs end
 function time() return math.floor(now) end
 local cvars = {screenshotFormat = "jpeg"}
 function GetCVar(k) return cvars[k] end

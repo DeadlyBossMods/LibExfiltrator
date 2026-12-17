@@ -565,10 +565,23 @@ local function planChunks(records, chunkMax)
 	return plan
 end
 
+-- One string of the parts, joined pairwise: n log n of copying instead of n squared. table.concat would refuse secrets.
+local function joinParts(parts)
+	while #parts > 1 do
+		local joined = {}
+		for i = 1, #parts, 2 do
+			joined[#joined + 1] = parts[i + 1] and parts[i] .. parts[i + 1] or parts[i]
+		end
+		parts = joined
+	end
+	return parts[1] or ""
+end
+
 local function chunkText(records, number, range)
-	local text = ("@%d/%d/%d;"):format(number, range.last - range.first + 1, range.first)
+	local parts = {("@%d/%d/%d;"):format(number, range.last - range.first + 1, range.first)}
 	for n = range.first, range.last do
 		local record = records[n]
+		local text = ""
 		for i = 1, record.count do
 			local value, tag = record.values[i], record.tags[i]
 			local drawn
@@ -585,8 +598,9 @@ local function chunkText(records, number, range)
 			end
 			text = text .. tag .. drawn .. (i < record.count and "/" or ";")
 		end
+		parts[#parts + 1] = text
 	end
-	return text
+	return joinParts(parts)
 end
 
 ---------------------------------------------------------------------------
@@ -864,7 +878,14 @@ local function finish(job, ok, problem)
 	pump()
 end
 
--- The function that puts page `index` of a dense export on screen, and how many pages there are
+-- Script time a frame may spend on preparing the next page, in milliseconds
+local PREPARE_BUDGET = 8
+local clock = debugprofilestop or function() return 0 end
+
+-- The function that puts page `index` of a dense export on screen, how many pages there are, and the function that
+-- prepares a page before that: it fills the chunks a few at a time while the export is hidden, until the deadline (a
+-- debugprofilestop time), and returns true once they are all set. A full page is hundreds of chunks of up to 8,150
+-- characters; building and setting them all in one frame can make the client stop the script ("script ran too long").
 ---@param layout table the dense layout for the window (layoutFor)
 local function denseShow(page, capture, layout, w, h)
 	local records = capture.records
@@ -874,19 +895,35 @@ local function denseShow(page, capture, layout, w, h)
 	local id = ("%x%x"):format(time(), captureCounter % 256)
 	local human = headerText(capture)
 	setHumanFont(page.human, capture.headerFontSize)
+	local preparing, nextSlot
+	local function prepare(index, deadline)
+		if preparing ~= index then
+			preparing, nextSlot = index, 1
+		end
+		local first = (index - 1) * layout.pageChunks + 1
+		while nextSlot <= #page.chunks do
+			local number = first + nextSlot - 1
+			page.chunks[nextSlot]:SetText(plan[number] and chunkText(records, number, plan[number]) or "")
+			nextSlot = nextSlot + 1
+			if nextSlot <= #page.chunks and clock() > deadline then
+				return false
+			end
+		end
+		return true
+	end
 	local function show(index)
+		if preparing ~= index or nextSlot <= #page.chunks then
+			-- not prepared (or not completely): fill the rest now
+			prepare(index, math.huge)
+		end
 		local first = (index - 1) * layout.pageChunks + 1
 		local count = max(0, min(layout.pageChunks, #plan - first + 1))
 		page.header:SetText(("LEX1/%s/%d/%d/%d/%d/%d/%dx%d/%s;"):format(id, index, pageCount, first, count, #LAYERS, w, h,
 			escapePublic(capture.label)))
 		page.human:SetText(human or "")
-		for slot, text in ipairs(page.chunks) do
-			local number = first + slot - 1
-			text:SetText(plan[number] and chunkText(records, number, plan[number]) or "")
-		end
 		page.frame:Show()
 	end
-	return show, pageCount
+	return show, pageCount, prepare
 end
 
 -- Returns a problem, or nil after the export has started
@@ -899,7 +936,7 @@ local function start(job)
 		return "this client can't take screenshots from addons"
 	end
 	local layout, w, h = windowLayout(capture)
-	local page, show, pageCount
+	local page, show, pageCount, prepare
 	if capture.secrets > 0 and not findSecretEscape() then
 		return "this client can't escape secret values (C_Intl.Transliterate)"
 	end
@@ -922,7 +959,7 @@ local function start(job)
 			ui.pages[layout.key] = nil -- the first use of a font in a session can fail; build the page again next time
 			return "the font did not load, try again"
 		end
-		show, pageCount = denseShow(page, capture, layout, w, h)
+		show, pageCount, prepare = denseShow(page, capture, layout, w, h)
 	end
 	local previousFormat = GetCVar("screenshotFormat")
 	SetCVar("screenshotFormat", "png")
@@ -935,7 +972,7 @@ local function start(job)
 
 	ui.driver = ui.driver or CreateFrame("Frame")
 	local driver = ui.driver
-	local index, state, called, eventCame = 0, "next", 0, false
+	local index, state, called, eventCame, prepared = 0, "next", 0, false, false
 	local function eventDone()
 		lastShotSecond = time()
 		state = "next"
@@ -964,12 +1001,24 @@ local function start(job)
 			end
 		elseif job.cancelled then
 			finish(job, false, "cancelled")
-		elseif time() > lastShotSecond then
-			index = index + 1
-			if index > pageCount then
+		else
+			if index + 1 > pageCount then
 				finish(job, true)
 				return
 			end
+			-- the next page is filled in while hidden, over as many frames as it takes; screenshots are a second apart anyway
+			if prepare and not prepared then
+				local ok, done = pcall(prepare, index + 1, clock() + PREPARE_BUDGET)
+				if not ok then
+					finish(job, false, "error while drawing page " .. (index + 1) .. ": " .. tostring(done))
+					return
+				end
+				prepared = done
+			end
+			if (prepare and not prepared) or time() <= lastShotSecond then
+				return
+			end
+			index, prepared = index + 1, false
 			ui.root:Show()
 			local ok, err = pcall(show, index)
 			if not ok then
