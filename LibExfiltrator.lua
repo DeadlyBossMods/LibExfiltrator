@@ -11,6 +11,7 @@
 --       onExport = function(ok, pages, problem) end,   -- after every export of this capture
 --   })
 --   local number = capture:Add(GetTime(), "cast", UnitGUID(unit), spellID)   -- strings, numbers, booleans, nil; secret or not
+--   capture:Replace(number, GetTime(), "updated")      -- replace an existing record without changing its number
 --   capture:Add(lib.Max(name, 40))                     -- a secret string that takes at most 40 characters when drawn
 --   capture:Write(function(ok, pages, problem) end)    -- export as screenshots for the decoder
 --   capture:Write(callback, {plain = true, fontSize = 12, singleLine = true, columns = 1})
@@ -54,7 +55,7 @@
 --   Screenshot: the picture is the frame Screenshot() is called in. The page is shown in that frame and hidden in the
 --     next. The file is named by the second and written later; two finished in the same second corrupt each other,
 --     so the next screenshot waits for the event and for the next second.
-local MAJOR, MINOR = "LibExfiltrator", 2
+local MAJOR, MINOR = "LibExfiltrator", 3
 local lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not lib then return end
 
@@ -277,14 +278,12 @@ function lib:New(label, options)
 	return capture
 end
 
----Appends a record: any number of strings, numbers, booleans and nils, secret or not. Returns its number, or nil and
----the problem if it is too long to export (values of other types are an error).
-function Capture:Add(...)
+local function makeRecord(...)
 	local count = select("#", ...)
 	if count == 0 then
-		error("LibExfiltrator: a record needs at least one value", 2)
+		error("LibExfiltrator: a record needs at least one value", 3)
 	end
-	local values, tags, size = {}, {}, 0
+	local values, tags, size, secrets = {}, {}, 0, 0
 	for i = 1, count do
 		local value = select(i, ...)
 		local bound
@@ -304,10 +303,10 @@ function Capture:Add(...)
 		elseif kind == "nil" then
 			tags[i] = "z"
 		else
-			error(("LibExfiltrator: value %d is a %s; records take strings, numbers, booleans and nil"):format(i, kind), 2)
+			error(("LibExfiltrator: value %d is a %s; records take strings, numbers, booleans and nil"):format(i, kind), 3)
 		end
 		if secret then
-			self.secrets = self.secrets + 1
+			secrets = secrets + 1
 		end
 		values[i] = value
 	end
@@ -316,13 +315,66 @@ function Capture:Add(...)
 	if size > RECORD_MAX then
 		return nil, ("a record of up to %d characters is too long (%d at most)"):format(size, RECORD_MAX)
 	end
+	return {values = values, tags = tags, count = count, size = size, secrets = secrets}
+end
+
+---Appends a record: any number of strings, numbers, booleans and nils, secret or not. Returns its number, or nil and
+---the problem if it is too long to export (values of other types are an error).
+function Capture:Add(...)
+	local record, problem = makeRecord(...)
+	if not record then return nil, problem end
 	local records = self.records
-	-- size: the most characters the record takes when drawn
-	records[#records + 1] = {values = values, tags = tags, count = count, size = size}
+	records[#records + 1] = record
+	self.secrets = self.secrets + record.secrets
 	if ui.scheduleRefresh then
 		ui.scheduleRefresh(self)
 	end
 	return #records
+end
+
+local function chunkAt(chunks, number)
+	local low, high = 1, #chunks
+	while low < high do
+		local mid = floor((low + high) / 2)
+		if chunks[mid].last < number then low = mid + 1 else high = mid end
+	end
+	return low
+end
+
+local function updatePageCache(cache, records, number, size, oldSize)
+	if not cache or size == oldSize or number > cache.count then return end
+	if not cache.dirty then
+		local chunks = cache.chunks
+		local low = chunkAt(chunks, number)
+		local chunk, previous, nextChunk = chunks[low], chunks[low - 1], chunks[low + 1]
+		local used, limit = chunk.used + size - oldSize, cache.chunkMax - CHUNK_HEADER_MAX
+		local overflow = used > limit and chunk.first ~= chunk.last
+		local joinsPrevious = previous and number == chunk.first and previous.used + size <= limit
+		local joinsNext = nextChunk and used + records[nextChunk.first].size <= limit
+		if not overflow and not joinsPrevious and not joinsNext then
+			chunk.used = used
+			return
+		end
+	end
+	local first = max(1, number - 1)
+	cache.dirty = min(cache.dirty or first, first)
+end
+
+---Replaces an existing record, retaining its number. On an oversized record, leaves the original intact.
+function Capture:Replace(number, ...)
+	if issecretvalue(number) or type(number) ~= "number" or number < 1 or number % 1 ~= 0 or number > #self.records then
+		error("LibExfiltrator: record number must be an existing public integer", 2)
+	end
+	local record, problem = makeRecord(...)
+	if not record then return nil, problem end
+	local old = self.records[number]
+	self.records[number] = record
+	self.secrets = self.secrets - old.secrets + record.secrets
+	updatePageCache(self.pageCache, self.records, number, record.size, old.size)
+	if ui.scheduleRefresh then
+		ui.scheduleRefresh(self)
+	end
+	return number
 end
 
 function Capture:Count()
@@ -332,6 +384,7 @@ end
 function Capture:Clear()
 	self.records = {}
 	self.secrets = 0
+	self.pageCache = nil
 	if ui.preview and ui.preview.capture == self and ui.refreshPreview then
 		ui.refreshPreview()
 	end
@@ -548,21 +601,46 @@ end
 ---------------------------------------------------------------------------
 -- Chunks
 ---------------------------------------------------------------------------
--- Which records go into which chunk: {first = record number, last = record number}, by the records' sizes alone
-local function planChunks(records, chunkMax)
-	local plan, first, used = {}, 1, 0
-	for number, record in ipairs(records) do
+-- Which records go into which chunk, by the records' sizes alone
+local function extendChunks(records, chunkMax, plan, first)
+	local chunk = plan[#plan]
+	local used = chunk and chunk.used or 0
+	for number = first, #records do
+		local record = records[number]
 		local size = record.size
 		if used > 0 and used + size > chunkMax - CHUNK_HEADER_MAX then
-			plan[#plan + 1] = {first = first, last = number - 1}
-			first, used = number, 0
+			chunk, used = nil, 0
+		end
+		if not chunk then
+			chunk = {first = number}
+			plan[#plan + 1] = chunk
 		end
 		used = used + size
-	end
-	if used > 0 then
-		plan[#plan + 1] = {first = first, last = #records}
+		chunk.last, chunk.used = number, used
 	end
 	return plan
+end
+
+local function planChunks(records, chunkMax)
+	return extendChunks(records, chunkMax, {}, 1)
+end
+
+local function cachedChunks(capture, chunkMax)
+	local cache = capture.pageCache
+	if not cache or cache.chunkMax ~= chunkMax then
+		cache = {chunkMax = chunkMax, chunks = {}, count = 0}
+		capture.pageCache = cache
+	end
+	if cache.dirty then
+		local chunks = cache.chunks
+		local low = chunkAt(chunks, cache.dirty)
+		cache.count = chunks[low].first - 1
+		for i = #chunks, low, -1 do chunks[i] = nil end
+		cache.dirty = nil
+	end
+	extendChunks(capture.records, chunkMax, cache.chunks, cache.count + 1)
+	cache.count = #capture.records
+	return cache.chunks
 end
 
 -- One string of the parts, joined pairwise: n log n of copying instead of n squared. table.concat would refuse secrets.
@@ -690,10 +768,7 @@ local function setPlainFont(text, size)
 	end
 end
 
--- Where every record goes, page by page: {{n = record, x, y, h}, ...}. Public records are measured; a record with
--- secrets gets as many lines as its most characters could take, so a secret that is longer than its bound is cut off.
--- options: Write's (fontSize, singleLine, columns)
-local function planPlain(capture, w, h, options)
+local function plainLayout(capture, w, h, options)
 	local size, measure = options.fontSize or PLAIN_FONT_SIZE, ui.measure
 	setPlainFont(measure, size)
 	measure:SetWordWrap(false)
@@ -716,6 +791,18 @@ local function planPlain(capture, w, h, options)
 	local titleY = top
 	top = top + lineHeight + 6
 	local available = h - top - BOTTOM
+	return {size = size, charWidth = charWidth, lineHeight = lineHeight, columns = columns, columnWidth = columnWidth,
+		top = top, titleY = titleY, available = available, human = human}
+end
+
+-- Where every record goes, page by page: {{n = record, x, y, h}, ...}. Public records are measured; a record with
+-- secrets gets as many lines as its most characters could take, so a secret that is longer than its bound is cut off.
+-- options: Write's (fontSize, singleLine, columns)
+local function planPlain(capture, w, h, options)
+	local geometry = plainLayout(capture, w, h, options)
+	local size, charWidth, lineHeight = geometry.size, geometry.charWidth, geometry.lineHeight
+	local columns, columnWidth, top, available = geometry.columns, geometry.columnWidth, geometry.top, geometry.available
+	local measure = ui.measure
 	measure:SetWordWrap(true)
 	measure:SetWidth(columnWidth)
 	local pages, page, column, y = {}, {}, 1, 0
@@ -754,7 +841,7 @@ local function planPlain(capture, w, h, options)
 	if #page > 0 or #pages == 0 then
 		pages[#pages + 1] = page
 	end
-	return {pages = pages, w = w, size = size, width = columnWidth, titleY = titleY, human = human, singleLine = options.singleLine}
+	return {pages = pages, w = w, size = size, width = columnWidth, titleY = geometry.titleY, human = geometry.human, singleLine = options.singleLine}
 end
 
 local function plainPage()
@@ -837,10 +924,19 @@ end
 function Capture:Pages(options)
 	local layout, w, h = windowLayout(self)
 	if options and options.plain then
+		if options.singleLine then
+			local geometry = plainLayout(self, w, h, options)
+			ui.measure:SetText("")
+			local height, columns = min(geometry.lineHeight, geometry.available), geometry.columns
+			if height > 0 and columns >= 1 and columns % 1 == 0 then
+				local rows = floor((geometry.available - height) / (height + PLAIN_SPACING)) + 1
+				return max(1, ceil(#self.records / (rows * columns)))
+			end
+		end
 		return #planPlain(self, w, h, options).pages
 	end
 	if not layout then return nil end
-	return max(1, ceil(#planChunks(self.records, layout.chunkMax) / layout.pageChunks))
+	return max(1, ceil(#cachedChunks(self, layout.chunkMax) / layout.pageChunks))
 end
 
 local pump
@@ -928,7 +1024,12 @@ end
 
 -- Returns a problem, or nil after the export has started
 local function start(job)
-	local capture = job.capture
+	-- A running export must not see replacements or additions after its page plan was built.
+	local capture = {}
+	for key, value in pairs(job.capture) do capture[key] = value end
+	capture.records = {}
+	for i, record in ipairs(job.capture.records) do capture.records[i] = record end
+	setmetatable(capture, Capture)
 	if #capture.records == 0 then
 		return "nothing to export"
 	end
@@ -1398,7 +1499,8 @@ end
 -- Records added while the preview shows them are drawn a moment later, a few at a time instead of one by one
 function ui.scheduleRefresh(capture)
 	local f = ui.preview
-	if not f or f.capture ~= capture or not f:IsShown() or ui.refreshPending then return end
+	if not f or f.capture ~= capture or not f:IsShown() then return end
+	if ui.refreshPending then return end
 	ui.refreshPending = true
 	C_Timer.After(0.25, function()
 		ui.refreshPending = false
