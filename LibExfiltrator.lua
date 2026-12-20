@@ -55,7 +55,7 @@
 --   Screenshot: the picture is the frame Screenshot() is called in. The page is shown in that frame and hidden in the
 --     next. The file is named by the second and written later; two finished in the same second corrupt each other,
 --     so the next screenshot waits for the event and for the next second.
-local MAJOR, MINOR = "LibExfiltrator", 4
+local MAJOR, MINOR = "LibExfiltrator", 3
 local lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not lib then return end
 
