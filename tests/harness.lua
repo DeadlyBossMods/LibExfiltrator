@@ -43,6 +43,7 @@ local function object(kind)
 		if key == "GetValue" then return function(o) return rawget(o, "value") or 0 end end
 		if key == "SetChecked" then return function(o, v) o.checked = v end end
 		if key == "GetChecked" then return function(o) return rawget(o, "checked") end end
+		if key == "SetEnabled" then return function(o, v) o.enabled = v end end
 		if key == "SetTextColor" then return function(o, ...) o.color = {...} end end
 		return function() end
 	end})
@@ -238,6 +239,45 @@ asAddon(function()
 	capture:Replace(1, "longer replacement")
 	for i = #timers, 1, -1 do table.remove(timers, i).f() end
 	assert(calls > 0, "size-changing replacement did not recalculate pages")
+end)
+asAddon(function()
+	local originalW, originalH = SW, SH
+	SW, SH = 1280, 720
+	local capture
+	capture = lib:New("dynamic-header", {
+		header = function()
+			return capture.records[1].values[1] == "before" and "before" or "afterX" .. string.rep("\nsecond line", 40)
+		end,
+	})
+	capture:Add("before")
+	for _ = 1, 5000 do capture:Add(string.rep("x", 400)) end
+	capture:Preview()
+	local beforePages = capture:Pages()
+	local calls, pages = 0, capture.Pages
+	capture.Pages = function(self, ...) calls = calls + 1 return pages(self, ...) end
+	capture:Replace(1, "afterX")
+	for i = #timers, 1, -1 do table.remove(timers, i).f() end
+	assert(preview.header.text == "afterX" .. string.rep("\nsecond line", 40), "replacement did not update dynamic header")
+	assert(calls > 0, "dynamic header replacement did not recalculate pages")
+	local afterPages = capture:Pages()
+	assert(afterPages ~= beforePages, "test header did not change page count")
+	assert(preview.info.text:find(afterPages .. " screenshot", 1, true), "replacement left the screenshot estimate stale")
+	SW, SH = originalW, originalH
+end)
+asAddon(function()
+	local capture
+	local function changed() return capture.records[1].values[1] == "afterX" end
+	capture = lib:New("dynamic-settings", {settings = {
+		{label = "Changed", get = changed, set = function() end},
+		{kind = "button", label = function() return changed() and "After" or "Before" end,
+			enabled = changed, onClick = function() end},
+	}})
+	capture:Add("before")
+	capture:Preview()
+	capture:Replace(1, "afterX")
+	for i = #timers, 1, -1 do table.remove(timers, i).f() end
+	assert(preview.checks[1].checked, "replacement did not update checkbox")
+	assert(preview.tools[1].text == "After" and preview.tools[1].enabled, "replacement did not update button")
 end)
 preview.shown = false
 

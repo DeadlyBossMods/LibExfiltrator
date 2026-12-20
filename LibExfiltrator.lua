@@ -343,7 +343,8 @@ function Capture:Replace(number, ...)
 	self.records[number] = record
 	self.secrets = self.secrets - old.secrets + record.secrets
 	if ui.scheduleRefresh then
-		ui.scheduleRefresh(self, record.size == old.size and record.secrets == old.secrets)
+		ui.scheduleRefresh(self, record.size == old.size and record.secrets == old.secrets
+			and type(self.header) ~= "function" and #self.settings == 0)
 	end
 	return number
 end
