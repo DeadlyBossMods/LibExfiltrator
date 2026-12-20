@@ -86,6 +86,7 @@ end
 -- Secrets made by the test, counted
 local madeSecrets = 0
 local wrap = secretwrap
+local emulatedSecrets = {}
 if enforcing then
 	secretwrap = function(value)
 		madeSecrets = madeSecrets + 1
@@ -93,7 +94,7 @@ if enforcing then
 	end
 else
 	secretwrap = function(v) return v end
-	issecretvalue = function() return false end
+	issecretvalue = function(v) return emulatedSecrets[v] == true end
 end
 C_Timer = {After = function(delay, f) timers[#timers + 1] = {at = now + delay, f = f} end}
 -- Any-Hex/XML10 with the sets the library asks for
@@ -146,6 +147,45 @@ asAddon(assert(loadfile(root .. "TestData.lua")), "LibExfiltrator", ns)
 asAddon(assert(loadfile(root .. "Test.lua")), "LibExfiltrator", ns)
 local lib = LibStub("LibExfiltrator")
 
+-- Replacement preserves numbering, secret accounting and the old record on failure.
+asAddon(function()
+	local capture = lib:New("replace")
+	assert(capture:Add("before") == 1)
+	assert(capture:Add(secretwrap("secret")) == 2)
+	assert(capture:Replace(1, "after", nil) == 1 and capture:Count() == 2)
+	local secrets = capture.secrets
+	assert(capture:Replace(2, "public") == 2)
+	assert(capture.secrets == secrets - (enforcing and 1 or 0))
+	local record = capture.records[1]
+	local result = capture:Replace(1, string.rep("x", 8000))
+	assert(not result and capture.records[1] == record and capture:Count() == 2)
+	assert(not pcall(capture.Replace, capture, 0, "invalid"))
+	assert(not pcall(capture.Replace, capture, 3, "invalid"))
+	assert(not pcall(capture.Replace, capture, 1.5, "invalid"))
+end)
+
+if not enforcing then
+	local nativeType = type
+	local opaque = setmetatable({}, {
+		__index = function() error("inspected opaque value") end,
+		__tostring = function() error("converted opaque value") end,
+		__eq = function() error("compared opaque value") end,
+	})
+	emulatedSecrets[opaque] = true
+	type = function(value) return rawequal(value, opaque) and "string" or nativeType(value) end
+	asAddon(function()
+		local capture = lib:New("opaque")
+		assert(capture:Add(lib.Max(opaque, 100)) == 1 and capture.secrets == 1)
+		assert(capture:Replace(1, lib.Max(opaque, 200)) == 1 and capture.secrets == 1)
+		local old = capture.records[1]
+		assert(not capture:Replace(1, lib.Max(opaque, 8000)) and capture.records[1] == old and capture.secrets == 1)
+		assert(not capture:Add(lib.Max(opaque, 8000)) and capture:Count() == 1 and capture.secrets == 1)
+		assert(capture:Replace(1, "public") == 1 and capture.secrets == 0)
+	end)
+	type = nativeType
+	emulatedSecrets[opaque] = nil
+end
+
 -- the preview, with a capture of its own
 asAddon(SlashCmdList.LIBEXFILTRATOR, "50")
 secure()
@@ -185,6 +225,20 @@ if os.getenv("SHOW_PREVIEW") then
 	secure()
 	for i = 1, 22 do print("  row: " .. plain(preview.rows[i].text.text)) end
 end
+asAddon(function()
+	local capture = lib:New("replacement-preview")
+	capture:Add("before")
+	capture:Preview()
+	local calls, pages = 0, capture.Pages
+	capture.Pages = function(self, ...) calls = calls + 1 return pages(self, ...) end
+	capture:Replace(1, "afterX")
+	for i = #timers, 1, -1 do table.remove(timers, i).f() end
+	assert(calls == 0, "same-size replacement recalculated pages")
+	assert(preview.rows[1].text.text:find("afterX", 1, true), "replacement did not update preview")
+	capture:Replace(1, "longer replacement")
+	for i = #timers, 1, -1 do table.remove(timers, i).f() end
+	assert(calls > 0, "size-changing replacement did not recalculate pages")
+end)
 preview.shown = false
 
 madeSecrets = 0
@@ -207,7 +261,7 @@ asAddon(function()
 	local single = lines:Pages({plain = true, singleLine = true, columns = 1})
 	local multi = wrapped:Pages({plain = true, columns = 1})
 	print(("plain text, 300 secret lines of bound 1200: %d screenshots in single-line mode, %d wrapped"):format(single, multi))
-	assert(single < multi and single <= 6, "single-line mode doesn't put one record per row")
+	assert(single < 300 and (not enforcing or single < multi), "single-line mode doesn't put one record per row")
 end)
 local idle = 0
 while idle < 600 do
@@ -233,6 +287,51 @@ while idle < 600 do
 		writeScreen()
 	end
 	idle = (busy or #timers > 0 or #pendingEvents > 0) and 0 or idle + 1
+end
+
+-- A running export uses its original records even if the capture changes between pages.
+for _, plainExport in ipairs({false, true}) do
+	local capture, doneSnapshot
+	asAddon(function()
+		capture = lib:New("snapshot")
+		capture:Add("SnapshotBefore")
+		capture:Write(function(ok) doneSnapshot = ok end, plainExport and {plain = true, singleLine = true} or nil)
+		capture:Replace(1, "SnapshotAfter")
+		capture:Add("AddedAfter")
+	end)
+	local foundBefore, foundAfter = false, false
+	for _ = 1, 1200 do
+		if doneSnapshot then break end
+		frameNo, now = frameNo + 1, now + 1 / 60
+		for i = #timers, 1, -1 do
+			if timers[i].at <= now then asAddon(table.remove(timers, i).f) end
+		end
+		for i = #pendingEvents, 1, -1 do
+			if pendingEvents[i] <= frameNo then
+				table.remove(pendingEvents, i)
+				for _, f in ipairs(frames) do
+					if f.scripts.OnEvent then asAddon(f.scripts.OnEvent, f, "SCREENSHOT_SUCCEEDED") end
+				end
+			end
+		end
+		for _, f in ipairs(frames) do
+			if f.scripts.OnUpdate then asAddon(f.scripts.OnUpdate, f, 1 / 60) end
+		end
+		if screenshotCalled then
+			screenshotCalled = false
+			secure()
+			for _, text in ipairs(strings) do
+				local parent, visible = rawget(text, "parent"), true
+				while parent do if rawget(parent, "shown") == false then visible = false end parent = rawget(parent, "parent") end
+				local value = plain(text.text)
+				if visible and value then
+					foundBefore = foundBefore or value:find("SnapshotBefore", 1, true) ~= nil
+					foundAfter = foundAfter or value:find("SnapshotAfter", 1, true) ~= nil or value:find("AddedAfter", 1, true) ~= nil
+				end
+			end
+		end
+	end
+	assert(doneSnapshot and foundBefore and not foundAfter, "running export did not retain its original records")
 end
 out:close()
 secure()

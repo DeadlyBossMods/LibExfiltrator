@@ -31,6 +31,7 @@ local capture = lib:New("label", {
 
 local number = capture:Add(GetTime(), "cast", UnitGUID(unit), spellID)  -- a record; returns its number, or nil and the
                                                                         -- problem if it is too long to export
+capture:Replace(number, GetTime(), "updated")          -- replace that record, preserving its number
 capture:Add("target", lib.Max(UnitSpellTargetName(unit), 60))           -- a secret string of at most 60 drawn characters
 
 capture:Write(function(ok, pages, problem) end)      -- export as screenshots for the decoder
@@ -48,6 +49,7 @@ capture:SetHeader(text, fontSize)   capture:AddSetting(setting)
 ```
 
 - **Records** are tuples of strings, numbers, booleans and `nil`, secret or not. They live in memory only: a reload loses them.
+- `Replace(number, ...)` accepts the same values as `Add` and returns the record number, or nil and a problem if it is too long. An oversized replacement leaves the original intact; an invalid record number is an error. A running export uses the records as they were when it started.
 - **Secret strings need a bound.** How long a secret is can't be read, so pages are filled by the most characters a value can take. Secret numbers and booleans have fixed bounds; a secret string counts as 128 characters unless `lib.Max(value, n)` says otherwise. `n` counts characters as drawn: letters, digits, `-` and `.` take one, anything else up to nine. `lib.DrawnLength("Creature-0-1234-...")` gives that number for a public string of the same shape. A value over its bound can cut off the end of its chunk; the decoder reports that.
 - **An export** covers the screen for one frame per screenshot, switches the screenshot format to PNG for its duration and restores it. Exports of several captures run one after the other. The window must be at least 616 px wide.
 - **Numbers** come back exactly: public ones with the fewest of 14 to 17 significant digits that do, secret ones with 17 (Forever 1.60.1 formats secret numbers with `%.17g`; a client that refused would get 14, as `tostring` writes them).

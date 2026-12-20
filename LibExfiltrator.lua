@@ -11,6 +11,7 @@
 --       onExport = function(ok, pages, problem) end,   -- after every export of this capture
 --   })
 --   local number = capture:Add(GetTime(), "cast", UnitGUID(unit), spellID)   -- strings, numbers, booleans, nil; secret or not
+--   capture:Replace(number, GetTime(), "updated")      -- replace an existing record without changing its number
 --   capture:Add(lib.Max(name, 40))                     -- a secret string that takes at most 40 characters when drawn
 --   capture:Write(function(ok, pages, problem) end)    -- export as screenshots for the decoder
 --   capture:Write(callback, {plain = true, fontSize = 12, singleLine = true, columns = 1})
@@ -54,7 +55,7 @@
 --   Screenshot: the picture is the frame Screenshot() is called in. The page is shown in that frame and hidden in the
 --     next. The file is named by the second and written later; two finished in the same second corrupt each other,
 --     so the next screenshot waits for the event and for the next second.
-local MAJOR, MINOR = "LibExfiltrator", 2
+local MAJOR, MINOR = "LibExfiltrator", 3
 local lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not lib then return end
 
@@ -277,14 +278,12 @@ function lib:New(label, options)
 	return capture
 end
 
----Appends a record: any number of strings, numbers, booleans and nils, secret or not. Returns its number, or nil and
----the problem if it is too long to export (values of other types are an error).
-function Capture:Add(...)
+local function makeRecord(...)
 	local count = select("#", ...)
 	if count == 0 then
-		error("LibExfiltrator: a record needs at least one value", 2)
+		error("LibExfiltrator: a record needs at least one value", 3)
 	end
-	local values, tags, size = {}, {}, 0
+	local values, tags, size, secrets = {}, {}, 0, 0
 	for i = 1, count do
 		local value = select(i, ...)
 		local bound
@@ -304,10 +303,10 @@ function Capture:Add(...)
 		elseif kind == "nil" then
 			tags[i] = "z"
 		else
-			error(("LibExfiltrator: value %d is a %s; records take strings, numbers, booleans and nil"):format(i, kind), 2)
+			error(("LibExfiltrator: value %d is a %s; records take strings, numbers, booleans and nil"):format(i, kind), 3)
 		end
 		if secret then
-			self.secrets = self.secrets + 1
+			secrets = secrets + 1
 		end
 		values[i] = value
 	end
@@ -316,13 +315,37 @@ function Capture:Add(...)
 	if size > RECORD_MAX then
 		return nil, ("a record of up to %d characters is too long (%d at most)"):format(size, RECORD_MAX)
 	end
+	return {values = values, tags = tags, count = count, size = size, secrets = secrets}
+end
+
+---Appends a record: any number of strings, numbers, booleans and nils, secret or not. Returns its number, or nil and
+---the problem if it is too long to export (values of other types are an error).
+function Capture:Add(...)
+	local record, problem = makeRecord(...)
+	if not record then return nil, problem end
 	local records = self.records
-	-- size: the most characters the record takes when drawn
-	records[#records + 1] = {values = values, tags = tags, count = count, size = size}
+	records[#records + 1] = record
+	self.secrets = self.secrets + record.secrets
 	if ui.scheduleRefresh then
 		ui.scheduleRefresh(self)
 	end
 	return #records
+end
+
+---Replaces an existing record, retaining its number. On an oversized record, leaves the original intact.
+function Capture:Replace(number, ...)
+	if issecretvalue(number) or type(number) ~= "number" or number < 1 or number % 1 ~= 0 or number > #self.records then
+		error("LibExfiltrator: record number must be an existing public integer", 2)
+	end
+	local record, problem = makeRecord(...)
+	if not record then return nil, problem end
+	local old = self.records[number]
+	self.records[number] = record
+	self.secrets = self.secrets - old.secrets + record.secrets
+	if ui.scheduleRefresh then
+		ui.scheduleRefresh(self, record.size == old.size and record.secrets == old.secrets)
+	end
+	return number
 end
 
 function Capture:Count()
@@ -928,7 +951,12 @@ end
 
 -- Returns a problem, or nil after the export has started
 local function start(job)
-	local capture = job.capture
+	-- A running export must not see replacements or additions after its page plan was built.
+	local capture = {}
+	for key, value in pairs(job.capture) do capture[key] = value end
+	capture.records = {}
+	for i, record in ipairs(job.capture.records) do capture.records[i] = record end
+	setmetatable(capture, Capture)
 	if #capture.records == 0 then
 		return "nothing to export"
 	end
@@ -1396,13 +1424,21 @@ function ui.refreshPreview(rowsOnly, atEnd)
 end
 
 -- Records added while the preview shows them are drawn a moment later, a few at a time instead of one by one
-function ui.scheduleRefresh(capture)
+function ui.scheduleRefresh(capture, rowsOnly)
 	local f = ui.preview
-	if not f or f.capture ~= capture or not f:IsShown() or ui.refreshPending then return end
+	if not f or f.capture ~= capture or not f:IsShown() then return end
+	if f.plain then rowsOnly = false end
+	if ui.refreshPending then
+		ui.refreshRowsOnly = ui.refreshRowsOnly and rowsOnly
+		return
+	end
 	ui.refreshPending = true
+	ui.refreshRowsOnly = rowsOnly
 	C_Timer.After(0.25, function()
 		ui.refreshPending = false
-		ui.refreshPreview()
+		local onlyRows = ui.refreshRowsOnly
+		ui.refreshRowsOnly = nil
+		ui.refreshPreview(onlyRows)
 	end)
 end
 
