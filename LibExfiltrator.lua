@@ -372,8 +372,7 @@ function Capture:Replace(number, ...)
 	self.secrets = self.secrets - old.secrets + record.secrets
 	updatePageCache(self.pageCache, self.records, number, record.size, old.size)
 	if ui.scheduleRefresh then
-		ui.scheduleRefresh(self, record.size == old.size and record.secrets == old.secrets
-			and type(self.header) ~= "function" and #self.settings == 0)
+		ui.scheduleRefresh(self)
 	end
 	return number
 end
@@ -1498,21 +1497,14 @@ function ui.refreshPreview(rowsOnly, atEnd)
 end
 
 -- Records added while the preview shows them are drawn a moment later, a few at a time instead of one by one
-function ui.scheduleRefresh(capture, rowsOnly)
+function ui.scheduleRefresh(capture)
 	local f = ui.preview
 	if not f or f.capture ~= capture or not f:IsShown() then return end
-	if f.plain then rowsOnly = false end
-	if ui.refreshPending then
-		ui.refreshRowsOnly = ui.refreshRowsOnly and rowsOnly
-		return
-	end
+	if ui.refreshPending then return end
 	ui.refreshPending = true
-	ui.refreshRowsOnly = rowsOnly
 	C_Timer.After(0.25, function()
 		ui.refreshPending = false
-		local onlyRows = ui.refreshRowsOnly
-		ui.refreshRowsOnly = nil
-		ui.refreshPreview(onlyRows)
+		ui.refreshPreview()
 	end)
 end
 

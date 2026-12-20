@@ -236,8 +236,9 @@ asAddon(function()
 	capture.Pages = function(self, ...) calls = calls + 1 return pages(self, ...) end
 	capture:Replace(1, "afterX")
 	for i = #timers, 1, -1 do table.remove(timers, i).f() end
-	assert(calls == 0, "same-size replacement recalculated pages")
+	assert(calls > 0, "same-size replacement did not refresh the preview")
 	assert(preview.rows[1].text.text:find("afterX", 1, true), "replacement did not update preview")
+	calls = 0
 	capture:Replace(1, "longer replacement")
 	for i = #timers, 1, -1 do table.remove(timers, i).f() end
 	assert(calls > 0, "size-changing replacement did not recalculate pages")
@@ -264,6 +265,18 @@ asAddon(function()
 	local afterPages = capture:Pages()
 	assert(afterPages ~= beforePages, "test header did not change page count")
 	assert(preview.info.text:find(afterPages .. " screenshot", 1, true), "replacement left the screenshot estimate stale")
+
+	capture:SetHeader("before")
+	capture:Preview()
+	beforePages = capture:Pages()
+	local newHeader = "afterX" .. string.rep("\nsecond line", 40)
+	capture:SetHeader(newHeader)
+	capture:Replace(1, "before")
+	for i = #timers, 1, -1 do table.remove(timers, i).f() end
+	assert(preview.header.text == newHeader, "replacement did not update changed static header")
+	afterPages = capture:Pages()
+	assert(afterPages ~= beforePages, "test static header did not change page count")
+	assert(preview.info.text:find(afterPages .. " screenshot", 1, true), "replacement left the static-header estimate stale")
 	SW, SH = originalW, originalH
 end)
 asAddon(function()
