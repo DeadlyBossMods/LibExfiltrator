@@ -177,7 +177,9 @@ if not enforcing then
 	asAddon(function()
 		local capture = lib:New("opaque")
 		assert(capture:Add(lib.Max(opaque, 100)) == 1 and capture.secrets == 1)
+		assert(capture:Pages() == 1)
 		assert(capture:Replace(1, lib.Max(opaque, 200)) == 1 and capture.secrets == 1)
+		assert(capture:Pages() == 1)
 		local old = capture.records[1]
 		assert(not capture:Replace(1, lib.Max(opaque, 8000)) and capture.records[1] == old and capture.secrets == 1)
 		assert(not capture:Add(lib.Max(opaque, 8000)) and capture:Count() == 1 and capture.secrets == 1)
@@ -280,6 +282,104 @@ asAddon(function()
 	assert(preview.tools[1].text == "After" and preview.tools[1].enabled, "replacement did not update button")
 end)
 preview.shown = false
+
+asAddon(function()
+	local capture = lib:New("page-cache")
+	for _ = 1, 1400 do capture:Add(string.rep("x", 200)) end
+	capture:Pages()
+	local reads = 0
+	for _, record in ipairs(capture.records) do
+		local size, count = record.size, record.count
+		record.size, record.count = nil, nil
+		setmetatable(record, {__index = function(_, key)
+			if key == "size" then reads = reads + 1 return size end
+			if key == "count" then reads = reads + 1 return count end
+		end})
+	end
+	capture:Add("added")
+	reads = 0
+	capture:Pages()
+	assert(reads < 100, "appending rescanned the entire capture")
+	capture:Replace(capture:Count() - 1, string.rep("y", 201))
+	reads = 0
+	capture:Pages()
+	assert(reads < 100, "recent replacement rescanned the entire capture")
+	reads = 0
+	capture:Replace(5, string.rep("y", 201))
+	capture:Pages()
+	assert(reads < 100, "size-changing replacement with unchanged chunk boundaries rescanned the capture")
+	reads = 0
+	capture:Pages({plain = true, singleLine = true, columns = 1})
+	assert(reads < 100, "single-line page estimate scanned the entire capture")
+
+	local function checkExport(target, options)
+		local expected = target:Pages(options)
+		target:Write(nil, options)
+		assert(lib.running and lib.running.pageCount == expected, "page estimate differs from the export plan")
+		target:CancelWrite()
+		lib.ui.driver.scripts.OnUpdate()
+	end
+	local function checkFresh()
+		local fresh = lib:New("page-reference", {header = capture.header})
+		for _, record in ipairs(capture.records) do
+			fresh:Add(unpack(record.values, 1, record.count))
+		end
+		assert(capture:Pages() == fresh:Pages(), "cached dense page count differs from a fresh plan")
+		local cached, reference = capture.pageCache.chunks, fresh.pageCache.chunks
+		assert(#cached == #reference, "cached chunk count differs from a fresh plan")
+		for i, chunk in ipairs(cached) do
+			local expected = reference[i]
+			assert(chunk.first == expected.first and chunk.last == expected.last and chunk.used == expected.used,
+				"cached chunk boundaries differ from a fresh plan")
+		end
+		checkExport(capture)
+	end
+	checkFresh()
+	capture:Replace(1, string.rep("z", 500))
+	checkFresh()
+	for _, index in ipairs({40, 41, 79, 80, 81, 400, 800}) do
+		capture:Replace(index, string.rep("z", index % 2 == 0 and 1 or 600))
+	end
+	capture:Add("after replacements")
+	checkFresh()
+	capture:Replace(capture.pageCache.chunks[2].first, "z")
+	checkFresh()
+	capture:Replace(capture.pageCache.chunks[4].first, "z")
+	capture:Replace(capture.pageCache.chunks[2].first, "z")
+	checkFresh()
+	for i = 1, 80 do
+		local index = (i * 83) % 1400 + 1
+		capture:Replace(index, string.rep("v", (i * 137) % 700 + 1))
+		if i % 4 == 0 then checkFresh() end
+	end
+	local oldW = SW
+	SW = 1280
+	checkFresh()
+	SW = oldW
+	for _, columns in ipairs({1, 2, 3}) do
+		checkExport(capture, {plain = true, singleLine = true, columns = columns})
+	end
+	capture:Clear()
+	capture:Add("new")
+	checkFresh()
+	checkExport(capture, {plain = true, singleLine = true, columns = 1})
+end)
+asAddon(function()
+	local capture = lib:New("plain-page-boundaries", {header = "one\ntwo\nthree"})
+	for i = 1, 150 do
+		capture:Add("line")
+		if i == 1 or i == 37 or i == 38 or i == 74 or i == 75 or i == 150 then
+			for _, columns in ipairs({1, 2}) do
+				local options = {plain = true, singleLine = true, columns = columns}
+				local expected = capture:Pages(options)
+				capture:Write(nil, options)
+				assert(lib.running and lib.running.pageCount == expected, "single-line boundary estimate differs from export")
+				capture:CancelWrite()
+				lib.ui.driver.scripts.OnUpdate()
+			end
+		end
+	end
+end)
 
 madeSecrets = 0
 asAddon(SlashCmdList.LIBEXFILTRATOR, arg[4] or "export 2000")

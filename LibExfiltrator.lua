@@ -55,7 +55,7 @@
 --   Screenshot: the picture is the frame Screenshot() is called in. The page is shown in that frame and hidden in the
 --     next. The file is named by the second and written later; two finished in the same second corrupt each other,
 --     so the next screenshot waits for the event and for the next second.
-local MAJOR, MINOR = "LibExfiltrator", 3
+local MAJOR, MINOR = "LibExfiltrator", 4
 local lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not lib then return end
 
@@ -332,6 +332,34 @@ function Capture:Add(...)
 	return #records
 end
 
+local function chunkAt(chunks, number)
+	local low, high = 1, #chunks
+	while low < high do
+		local mid = floor((low + high) / 2)
+		if chunks[mid].last < number then low = mid + 1 else high = mid end
+	end
+	return low
+end
+
+local function updatePageCache(cache, records, number, size, oldSize)
+	if not cache or size == oldSize or number > cache.count then return end
+	if not cache.dirty then
+		local chunks = cache.chunks
+		local low = chunkAt(chunks, number)
+		local chunk, previous, nextChunk = chunks[low], chunks[low - 1], chunks[low + 1]
+		local used, limit = chunk.used + size - oldSize, cache.chunkMax - CHUNK_HEADER_MAX
+		local overflow = used > limit and chunk.first ~= chunk.last
+		local joinsPrevious = previous and number == chunk.first and previous.used + size <= limit
+		local joinsNext = nextChunk and used + records[nextChunk.first].size <= limit
+		if not overflow and not joinsPrevious and not joinsNext then
+			chunk.used = used
+			return
+		end
+	end
+	local first = max(1, number - 1)
+	cache.dirty = min(cache.dirty or first, first)
+end
+
 ---Replaces an existing record, retaining its number. On an oversized record, leaves the original intact.
 function Capture:Replace(number, ...)
 	if issecretvalue(number) or type(number) ~= "number" or number < 1 or number % 1 ~= 0 or number > #self.records then
@@ -342,6 +370,7 @@ function Capture:Replace(number, ...)
 	local old = self.records[number]
 	self.records[number] = record
 	self.secrets = self.secrets - old.secrets + record.secrets
+	updatePageCache(self.pageCache, self.records, number, record.size, old.size)
 	if ui.scheduleRefresh then
 		ui.scheduleRefresh(self, record.size == old.size and record.secrets == old.secrets
 			and type(self.header) ~= "function" and #self.settings == 0)
@@ -356,6 +385,7 @@ end
 function Capture:Clear()
 	self.records = {}
 	self.secrets = 0
+	self.pageCache = nil
 	if ui.preview and ui.preview.capture == self and ui.refreshPreview then
 		ui.refreshPreview()
 	end
@@ -572,21 +602,46 @@ end
 ---------------------------------------------------------------------------
 -- Chunks
 ---------------------------------------------------------------------------
--- Which records go into which chunk: {first = record number, last = record number}, by the records' sizes alone
-local function planChunks(records, chunkMax)
-	local plan, first, used = {}, 1, 0
-	for number, record in ipairs(records) do
+-- Which records go into which chunk, by the records' sizes alone
+local function extendChunks(records, chunkMax, plan, first)
+	local chunk = plan[#plan]
+	local used = chunk and chunk.used or 0
+	for number = first, #records do
+		local record = records[number]
 		local size = record.size
 		if used > 0 and used + size > chunkMax - CHUNK_HEADER_MAX then
-			plan[#plan + 1] = {first = first, last = number - 1}
-			first, used = number, 0
+			chunk, used = nil, 0
+		end
+		if not chunk then
+			chunk = {first = number}
+			plan[#plan + 1] = chunk
 		end
 		used = used + size
-	end
-	if used > 0 then
-		plan[#plan + 1] = {first = first, last = #records}
+		chunk.last, chunk.used = number, used
 	end
 	return plan
+end
+
+local function planChunks(records, chunkMax)
+	return extendChunks(records, chunkMax, {}, 1)
+end
+
+local function cachedChunks(capture, chunkMax)
+	local cache = capture.pageCache
+	if not cache or cache.chunkMax ~= chunkMax then
+		cache = {chunkMax = chunkMax, chunks = {}, count = 0}
+		capture.pageCache = cache
+	end
+	if cache.dirty then
+		local chunks = cache.chunks
+		local low = chunkAt(chunks, cache.dirty)
+		cache.count = chunks[low].first - 1
+		for i = #chunks, low, -1 do chunks[i] = nil end
+		cache.dirty = nil
+	end
+	extendChunks(capture.records, chunkMax, cache.chunks, cache.count + 1)
+	cache.count = #capture.records
+	return cache.chunks
 end
 
 -- One string of the parts, joined pairwise: n log n of copying instead of n squared. table.concat would refuse secrets.
@@ -714,10 +769,7 @@ local function setPlainFont(text, size)
 	end
 end
 
--- Where every record goes, page by page: {{n = record, x, y, h}, ...}. Public records are measured; a record with
--- secrets gets as many lines as its most characters could take, so a secret that is longer than its bound is cut off.
--- options: Write's (fontSize, singleLine, columns)
-local function planPlain(capture, w, h, options)
+local function plainLayout(capture, w, h, options)
 	local size, measure = options.fontSize or PLAIN_FONT_SIZE, ui.measure
 	setPlainFont(measure, size)
 	measure:SetWordWrap(false)
@@ -740,6 +792,18 @@ local function planPlain(capture, w, h, options)
 	local titleY = top
 	top = top + lineHeight + 6
 	local available = h - top - BOTTOM
+	return {size = size, charWidth = charWidth, lineHeight = lineHeight, columns = columns, columnWidth = columnWidth,
+		top = top, titleY = titleY, available = available, human = human}
+end
+
+-- Where every record goes, page by page: {{n = record, x, y, h}, ...}. Public records are measured; a record with
+-- secrets gets as many lines as its most characters could take, so a secret that is longer than its bound is cut off.
+-- options: Write's (fontSize, singleLine, columns)
+local function planPlain(capture, w, h, options)
+	local geometry = plainLayout(capture, w, h, options)
+	local size, charWidth, lineHeight = geometry.size, geometry.charWidth, geometry.lineHeight
+	local columns, columnWidth, top, available = geometry.columns, geometry.columnWidth, geometry.top, geometry.available
+	local measure = ui.measure
 	measure:SetWordWrap(true)
 	measure:SetWidth(columnWidth)
 	local pages, page, column, y = {}, {}, 1, 0
@@ -778,7 +842,7 @@ local function planPlain(capture, w, h, options)
 	if #page > 0 or #pages == 0 then
 		pages[#pages + 1] = page
 	end
-	return {pages = pages, w = w, size = size, width = columnWidth, titleY = titleY, human = human, singleLine = options.singleLine}
+	return {pages = pages, w = w, size = size, width = columnWidth, titleY = geometry.titleY, human = geometry.human, singleLine = options.singleLine}
 end
 
 local function plainPage()
@@ -861,10 +925,19 @@ end
 function Capture:Pages(options)
 	local layout, w, h = windowLayout(self)
 	if options and options.plain then
+		if options.singleLine then
+			local geometry = plainLayout(self, w, h, options)
+			ui.measure:SetText("")
+			local height, columns = min(geometry.lineHeight, geometry.available), geometry.columns
+			if height > 0 and columns >= 1 and columns % 1 == 0 then
+				local rows = floor((geometry.available - height) / (height + PLAIN_SPACING)) + 1
+				return max(1, ceil(#self.records / (rows * columns)))
+			end
+		end
 		return #planPlain(self, w, h, options).pages
 	end
 	if not layout then return nil end
-	return max(1, ceil(#planChunks(self.records, layout.chunkMax) / layout.pageChunks))
+	return max(1, ceil(#cachedChunks(self, layout.chunkMax) / layout.pageChunks))
 end
 
 local pump
