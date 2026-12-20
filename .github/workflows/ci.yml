@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+env:
+  # emmericp/elune: Lua 5.1 with WoW's taint and secret values
+  ELUNE_REF: fdc980fe262aa4b6c52566c78ec96df9f273b333
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          path: ./workspace
+      - name: Luacheck
+        uses: BigWigsMods/luacheck@main
+        with:
+          args: "--no-color -q"
+          path: ./workspace
+      - name: LuaLS check
+        uses: DeadlyBossMods/LuaLS-config@main
+        with:
+          luals-check-dir: ${{ github.workspace }}/workspace
+
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+      - name: Cache elune
+        id: cache-elune
+        uses: actions/cache@v5
+        with:
+          path: elune/build/linux/bin/Release/lua5.1
+          key: elune-${{ env.ELUNE_REF }}
+      - if: ${{ steps.cache-elune.outputs.cache-hit != 'true' }}
+        name: Checkout elune
+        uses: actions/checkout@v5
+        with:
+          repository: emmericp/elune
+          ref: ${{ env.ELUNE_REF }}
+          path: ./elune
+      - if: ${{ steps.cache-elune.outputs.cache-hit != 'true' }}
+        name: Build elune
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          cd elune
+          cmake --preset linux
+          cmake --build --preset linux --target lua
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install Pillow
+        run: pip install pillow
+      - name: Run tests
+        run: LUA51="$GITHUB_WORKSPACE/elune/build/linux/bin/Release/lua5.1" PYTHON=python tests/run.sh
